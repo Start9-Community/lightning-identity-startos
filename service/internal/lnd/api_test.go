@@ -2,6 +2,8 @@ package lnd
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -91,5 +93,111 @@ func TestSendPaymentRefusalMessage(t *testing.T) {
 	}
 	if e.Message != msg || e.Code != 2 {
 		t.Fatalf("got code %d message %q", e.Code, e.Message)
+	}
+}
+
+// A streaming endpoint wraps its error as {"error": {...}}. Every reader of
+// a non-2xx answer has to look inside, not only SendPaymentV2: TrackPayment
+// tells "the node never started this payment" from "the node could not be
+// asked" by the code in there, and the first releases an identity's balance
+// while the second must not.
+func TestStreamErrorsAreUnwrapped(t *testing.T) {
+	hash := strings.Repeat("ab", 32)
+	for _, c := range []struct {
+		name     string
+		status   int
+		body     string
+		notFound bool
+		message  string
+	}{
+		{"wrapped not found behind a 500", 500, `{"error":{"code":5,"message":"payment isn't initiated","details":[]}}`, true, ""},
+		{"bare not found", 404, `{"code":5,"message":"payment isn't initiated"}`, true, ""},
+		{"wrapped refusal", 500, `{"error":{"code":2,"message":"cannot get macaroon: root key with id 7 doesn't exist","details":[]}}`, false, "cannot get macaroon: root key with id 7 doesn't exist"},
+		{"not JSON", 502, "bad gateway\n", false, "bad gateway"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(c.status)
+			_, _ = w.Write([]byte(c.body))
+		}))
+		cli := &Client{baseURL: srv.URL, http: srv.Client()}
+		_, err := cli.TrackPayment(context.Background(), hash)
+		srv.Close()
+		if c.notFound {
+			if !errors.Is(err, ErrPaymentNotFound) {
+				t.Errorf("%s: err = %v, want ErrPaymentNotFound", c.name, err)
+			}
+			continue
+		}
+		var e *Error
+		if !errors.As(err, &e) || e.Message != c.message || e.Status != c.status {
+			t.Errorf("%s: err = %v, want status %d message %q", c.name, err, c.status, c.message)
+		}
+	}
+}
+
+// LND does not give a refused macaroon a status of its own: over REST every
+// one of them is HTTP 500 with gRPC code 2, and only the text says what
+// happened. These are the messages LND 0.21 produces, and a few that must
+// not be mistaken for them.
+func TestIsPermissionDenied(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"cannot get macaroon: root key with id 5507420089548628854 doesn't exist":                            true,
+		"verification failed: signature mismatch after caveat verification":                                  true,
+		`verification failed: caveat "time-before 2026-01-01T00:00:00Z" not satisfied: macaroon has expired`: true,
+		"permission denied":          true,
+		"expected 1 macaroon, got 0": true,
+		"cannot accept macaroon with custom caveat 'lightning-identity-guard', no middleware registered to handle it": true,
+		"guard: sending is disabled":            false,
+		"invoice expired":                       false,
+		"payment isn't initiated":               false,
+		"the wallet's verification failed once": false,
+		"":                                      false,
+	} {
+		if got := IsPermissionDenied(&Error{Status: 500, Code: 2, Message: msg}); got != want {
+			t.Errorf("%q: %v, want %v", msg, got, want)
+		}
+	}
+	for _, e := range []*Error{{Status: 401}, {Status: 403}, {Status: 500, Code: 7}, {Status: 500, Code: 16}} {
+		if !IsPermissionDenied(e) {
+			t.Errorf("%+v not recognized", e)
+		}
+	}
+	if IsPermissionDenied(errors.New("permission denied")) {
+		t.Error("an error that did not come from LND was taken for a refusal")
+	}
+}
+
+// A credential is baked under the root key it is told to use, and that key
+// can be deleted by its id. The id is sent as a string: it is a uint64, and
+// the ones this service uses are far past what a double holds exactly.
+func TestBakeAndDeleteUnderARootKey(t *testing.T) {
+	const id = uint64(5507420089548628854)
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.Path+" "+string(body))
+		mu.Unlock()
+		if r.Method == http.MethodDelete {
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"macaroon":"00"}`))
+	}))
+	defer srv.Close()
+	c := &Client{baseURL: srv.URL, http: srv.Client()}
+	if _, err := c.BakeMacaroon(context.Background(), id, URIPermissions("/lnrpc.Lightning/GetInfo")); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := c.DeleteMacaroonID(context.Background(), id)
+	if err != nil || !deleted {
+		t.Fatalf("delete: %v %v", deleted, err)
+	}
+	if len(seen) != 2 || !strings.HasPrefix(seen[0], "POST /v1/macaroon ") || !strings.Contains(seen[0], `"root_key_id":"5507420089548628854"`) {
+		t.Fatalf("bake request: %q", seen)
+	}
+	if seen[1] != "DELETE /v1/macaroon/5507420089548628854 " {
+		t.Fatalf("delete request: %q", seen[1])
 	}
 }

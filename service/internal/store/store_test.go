@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestIdentitiesAndNames(t *testing.T) {
@@ -221,5 +223,48 @@ func TestUpdateInvoiceIsCompareAndSet(t *testing.T) {
 	}
 	if _, err := s.UpdateInvoice("missing", settle); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing invoice: %v", err)
+	}
+}
+
+// A claimed request stays claimed across a reopen of the database (a restart
+// of core), and its record goes once it is too old to be accepted anyway.
+func TestClaimRequestSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	if first, err := st.ClaimRequest("aa", now.Add(2*time.Minute), now); err != nil || !first {
+		t.Fatalf("first claim: %v %v", first, err)
+	}
+	if first, err := st.ClaimRequest("aa", now.Add(2*time.Minute), now); err != nil || first {
+		t.Fatalf("second claim in the same process: %v %v", first, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if first, err := st.ClaimRequest("aa", now.Add(2*time.Minute), now.Add(time.Minute)); err != nil || first {
+		t.Fatalf("claim after reopen: %v %v (a restart must not forget a handled request)", first, err)
+	}
+	if first, err := st.ClaimRequest("", now, now); err == nil || first {
+		t.Fatal("an empty request id was claimed")
+	}
+	// Past `until` the record is dropped by the next claim, whatever it is for.
+	if first, err := st.ClaimRequest("bb", now.Add(10*time.Minute), now.Add(3*time.Minute)); err != nil || !first {
+		t.Fatalf("claim bb: %v %v", first, err)
+	}
+	n := 0
+	_ = st.db.View(func(tx *bolt.Tx) error {
+		n = tx.Bucket(bNWCRequests).Stats().KeyN
+		return nil
+	})
+	if n != 1 {
+		t.Fatalf("%d records kept, want 1 (the expired one should be gone)", n)
 	}
 }

@@ -476,6 +476,7 @@ type credentialView struct {
 	Expires string // "2026-11-19 14:03 UTC", empty when not baked
 	Methods []string
 	Caveats []string
+	RootKey string // the LND root key id it is baked under, in decimal
 }
 
 // systemView is the guard's status, typed. The status arrives as JSON over
@@ -512,6 +513,7 @@ func guardStrings(guard map[string]any, key string) []string {
 
 func newCredentialView(guard map[string]any, prefix string) credentialView {
 	v := credentialView{Methods: guardStrings(guard, prefix+"_methods"), Caveats: guardStrings(guard, prefix+"_caveats")}
+	v.RootKey, _ = guard[prefix+"_root_key_id"].(string)
 	if t, ok := guardTime(guard, prefix+"_expires"); ok {
 		v.Baked = true
 		v.Expires = t.UTC().Format("2006-01-02 15:04 UTC")

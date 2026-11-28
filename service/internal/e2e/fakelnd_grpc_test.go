@@ -124,11 +124,11 @@ func (g *fakeGRPC) trackPaymentREST(w http.ResponseWriter, r *http.Request) {
 		g.mu.Unlock()
 		fb, err := g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: g.customCondition(m), InterceptType: &lnrpc.RPCMiddlewareRequest_StreamAuth{StreamAuth: &lnrpc.StreamAuth{MethodFullUri: "/routerrpc.Router/TrackPaymentV2"}}})
 		if err != nil {
-			http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+			refuse(w, r, err.Error())
 			return
 		}
 		if fb.GetError() != "" {
-			http.Error(w, `{"code":7,"message":"`+fb.GetError()+`"}`, 403)
+			refuse(w, r, fb.GetError())
 			return
 		}
 	}
@@ -189,10 +189,10 @@ func (g *fakeGRPC) authGRPC(ctx context.Context) error {
 	md, _ := metadata.FromIncomingContext(ctx)
 	vals := md.Get("macaroon")
 	if len(vals) == 0 {
-		return status.Error(codes.Unauthenticated, "expected 1 macaroon, got 0")
+		return status.Error(codes.Unknown, "expected 1 macaroon, got 0")
 	}
 	if _, err := g.lnd.checkMacaroon(vals[0]); err != nil {
-		return status.Error(codes.Unauthenticated, err.Error())
+		return status.Error(codes.Unknown, err.Error())
 	}
 	return nil
 }
@@ -208,8 +208,7 @@ func (g *fakeGRPC) BakeMacaroon(ctx context.Context, req *lnrpc.BakeMacaroonRequ
 	if err := g.authGRPC(ctx); err != nil {
 		return nil, err
 	}
-	m, _ := mac.New(g.lnd.rootKey, []byte("baked"), "lnd", mac.V2)
-	raw, _ := m.MarshalBinary()
+	raw, _ := g.lnd.bake(strconv.FormatUint(req.GetRootKeyId(), 10)).MarshalBinary()
 	return &lnrpc.BakeMacaroonResponse{Macaroon: hex.EncodeToString(raw)}, nil
 }
 
@@ -351,22 +350,22 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		cond := g.customCondition(m)
 		fb, err := g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_StreamAuth{StreamAuth: &lnrpc.StreamAuth{MethodFullUri: method}}})
 		if err != nil {
-			http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+			refuse(w, r, err.Error())
 			return
 		}
 		if fb.GetError() != "" {
-			http.Error(w, `{"code":7,"message":"`+fb.GetError()+`"}`, 403)
+			refuse(w, r, fb.GetError())
 			return
 		}
 		reqAmt, _ := strconv.ParseInt(body.AmtMsat, 10, 64) // the request as the caller sent it
 		spr, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: body.PaymentRequest, AmtMsat: reqAmt, FeeLimitMsat: feeLimit})
 		fb, err = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_Request{Request: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "routerrpc.SendPaymentRequest", Serialized: spr}}})
 		if err != nil {
-			http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+			refuse(w, r, err.Error())
 			return
 		}
 		if fb.GetError() != "" {
-			http.Error(w, `{"code":7,"message":"`+fb.GetError()+`"}`, 403)
+			refuse(w, r, fb.GetError())
 			return
 		}
 	}

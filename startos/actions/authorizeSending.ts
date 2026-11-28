@@ -99,7 +99,9 @@ export const authorizeSending = sdk.Action.withInput(
         ? i18n(
             'The guard applies this within a few seconds and bakes the spend credential once its middleware is registered with LND. The Admin UI dashboard shows the caps in force.',
           )
-        : i18n('The guard removes the spend credential within a few seconds.'),
+        : i18n(
+            'The guard removes the spend credential within a few seconds and revokes it at LND.',
+          ),
       result: null,
     }
   },

@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,9 +36,16 @@ import (
 type fakeLND struct {
 	srv     *httptest.Server
 	caFile  string
-	rootKey []byte
+	rootKey []byte // root key 0, the one LND's own macaroons are under
 	leaf    tls.Certificate
 	grpc    *fakeGRPC
+
+	// The other root keys, by id in decimal, as LND keeps them: made the
+	// first time a macaroon is baked under an id, gone when it is deleted.
+	// keyLog is every bake and delete in the order they happened
+	// ("bake <id>", "delete <id>").
+	rootKeys map[string][]byte
+	keyLog   []string
 
 	mu       sync.Mutex
 	invoices map[string]*fakeInvoiceRow
@@ -54,6 +62,12 @@ type fakeLND struct {
 	// stream was opened.
 	lookups    map[string]int
 	subscribes int
+
+	// deleteErr makes every root key deletion fail, and delete nothing.
+	deleteErr bool
+	// afterDecode runs when an invoice has been decoded, before the answer
+	// is sent: the moment between core reading an invoice and paying it.
+	afterDecode func()
 }
 
 type fakeInvoiceRow struct {
@@ -77,7 +91,7 @@ func (i *fakeInvoiceRow) bolt11() string {
 
 func newFakeLND(t *testing.T, dir string) *fakeLND {
 	t.Helper()
-	f := &fakeLND{invoices: map[string]*fakeInvoiceRow{}, settled: make(chan *fakeInvoiceRow, 16), rootKey: []byte("fake-root-key")}
+	f := &fakeLND{invoices: map[string]*fakeInvoiceRow{}, settled: make(chan *fakeInvoiceRow, 16), rootKey: []byte("fake-root-key"), rootKeys: map[string][]byte{}}
 	// CA + leaf for 127.0.0.1
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	caTpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test root"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true}
@@ -107,7 +121,7 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 			return
 		}
 		if string(m.Id()) != "admin" {
-			http.Error(w, `{"code":7,"message":"permission denied"}`, 403)
+			refuse(w, r, "permission denied")
 			return
 		}
 		f.mu.Lock()
@@ -133,20 +147,60 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 		writeJSON(w, map[string]any{"channels": out})
 	})
 	mux.HandleFunc("/v1/macaroon", func(w http.ResponseWriter, r *http.Request) {
-		if !f.auth(w, r) {
+		if !f.adminOnly(w, r) {
 			return
 		}
 		var body struct {
 			Permissions []struct{ Entity, Action string } `json:"permissions"`
+			RootKeyID   json.RawMessage                   `json:"root_key_id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if len(body.Permissions) == 0 || body.Permissions[0].Entity != "uri" {
 			http.Error(w, `{"code":3,"message":"bad permissions"}`, 400)
 			return
 		}
-		m, _ := mac.New(f.rootKey, []byte("baked"), "lnd", mac.V2)
-		raw, _ := m.MarshalBinary()
+		// A uint64: proto3 JSON takes it as a string or as a number.
+		id := strings.Trim(string(body.RootKeyID), `"`)
+		if id == "" {
+			id = "0"
+		}
+		if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+			http.Error(w, `{"code":3,"message":"bad root_key_id"}`, 400)
+			return
+		}
+		raw, _ := f.bake(id).MarshalBinary()
 		writeJSON(w, map[string]string{"macaroon": hex.EncodeToString(raw)})
+	})
+	// DELETE /v1/macaroon/{root_key_id}, as LND answers it: the default
+	// key cannot be deleted, a key that does not exist is not an error.
+	mux.HandleFunc("/v1/macaroon/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			http.Error(w, `{"code":12,"message":"Method Not Allowed"}`, 405)
+			return
+		}
+		if !f.adminOnly(w, r) {
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/v1/macaroon/")
+		if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+			http.Error(w, `{"code":3,"message":"bad root_key_id"}`, 400)
+			return
+		}
+		if id == "0" {
+			http.Error(w, `{"code":2,"message":"the specified ID cannot be deleted"}`, 500)
+			return
+		}
+		f.mu.Lock()
+		if f.deleteErr {
+			f.mu.Unlock()
+			http.Error(w, `{"code":2,"message":"macaroon store unavailable"}`, 500)
+			return
+		}
+		_, existed := f.rootKeys[id]
+		delete(f.rootKeys, id)
+		f.keyLog = append(f.keyLog, "delete "+id)
+		f.mu.Unlock()
+		writeJSON(w, map[string]bool{"deleted": existed})
 	})
 	mux.HandleFunc("/v1/invoices", func(w http.ResponseWriter, r *http.Request) {
 		if !f.auth(w, r) {
@@ -220,18 +274,24 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 			http.Error(w, `{"code":3,"message":"`+err.Error()+`"}`, 400)
 			return
 		}
+		f.mu.Lock()
+		hook := f.afterDecode
+		f.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		writeJSON(w, map[string]any{"destination": strings.Repeat("cd", 33), "payment_hash": pr.hash, "num_msat": fmt.Sprint(pr.msat), "timestamp": fmt.Sprint(time.Now().Unix()), "expiry": "3600", "description": "fake"})
 	})
 	mux.HandleFunc("/v2/router/send", func(w http.ResponseWriter, r *http.Request) {
 		if f.grpc == nil {
-			http.Error(w, `{"code":16,"message":"no middleware registered for custom caveat"}`, 401)
+			refuse(w, r, "cannot accept macaroon with custom caveat, no middleware registered to handle it")
 			return
 		}
 		f.grpc.sendPaymentREST(w, r)
 	})
 	mux.HandleFunc("/v2/router/track/", func(w http.ResponseWriter, r *http.Request) {
 		if f.grpc == nil {
-			http.Error(w, `{"code":16,"message":"no middleware registered for custom caveat"}`, 401)
+			refuse(w, r, "cannot accept macaroon with custom caveat, no middleware registered to handle it")
 			return
 		}
 		f.grpc.trackPaymentREST(w, r)
@@ -266,26 +326,74 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 	return f
 }
 
+// bake makes a macaroon under the root key with this id, creating the key if
+// this is the first use of the id, as LND does. The macaroon's own id says
+// which key it is under ("baked" for key 0, "baked:<id>" otherwise), which
+// is where LND keeps that too.
+func (f *fakeLND) bake(id string) *mac.Macaroon {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keyLog = append(f.keyLog, "bake "+id)
+	if id == "0" {
+		m, _ := mac.New(f.rootKey, []byte("baked"), "lnd", mac.V2)
+		return m
+	}
+	key, ok := f.rootKeys[id]
+	if !ok {
+		key = make([]byte, 32)
+		_, _ = rand.Read(key)
+		f.rootKeys[id] = key
+	}
+	m, _ := mac.New(key, []byte("baked:"+id), "lnd", mac.V2)
+	return m
+}
+
+// keys returns the log of bakes and deletes so far.
+func (f *fakeLND) keys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.keyLog...)
+}
+
+// rootKeyID is the root key a macaroon says it is under, in decimal.
+func rootKeyID(m *mac.Macaroon) string {
+	if id, ok := strings.CutPrefix(string(m.Id()), "baked:"); ok {
+		return id
+	}
+	return "0"
+}
+
 // checkMacaroon verifies a hex macaroon the way LND would (signature chain
-// over the root key, except for the unbaked "admin" test macaroon) and
-// returns it parsed.
+// over the root key it names, except for the unbaked "admin" test macaroon)
+// and returns it parsed. The errors are LND's own words: they are all a
+// client has to go on (see lnd.IsPermissionDenied).
 func (f *fakeLND) checkMacaroon(h string) (*mac.Macaroon, error) {
 	raw, err := hex.DecodeString(h)
 	if err != nil {
-		return nil, errors.New("bad macaroon")
+		return nil, errors.New("encoding/hex: invalid byte")
 	}
 	var m mac.Macaroon
 	if err := m.UnmarshalBinary(raw); err != nil {
-		return nil, errors.New("bad macaroon")
+		return nil, errors.New("unmarshal v2: invalid macaroon")
 	}
 	if string(m.Id()) != "admin" {
-		if err := m.Verify(f.rootKey, func(c string) error { return nil }, nil); err != nil {
-			return nil, errors.New("macaroon verification failed")
+		key := f.rootKey
+		if id := rootKeyID(&m); id != "0" {
+			f.mu.Lock()
+			k, ok := f.rootKeys[id]
+			f.mu.Unlock()
+			if !ok {
+				return nil, errors.New("cannot get macaroon: root key with id " + id + " doesn't exist")
+			}
+			key = k
+		}
+		if err := m.Verify(key, func(c string) error { return nil }, nil); err != nil {
+			return nil, errors.New("verification failed: signature mismatch after caveat verification")
 		}
 		// A custom caveat with no middleware registered is rejected outright,
 		// as LND does.
 		if hasCustomCaveat(&m) && (f.grpc == nil || f.grpc.registered() == "") {
-			return nil, errors.New("no middleware registered for custom caveat")
+			return nil, errors.New("cannot accept macaroon with custom caveat, no middleware registered to handle it")
 		}
 	}
 	f.mu.Lock()
@@ -294,15 +402,32 @@ func (f *fakeLND) checkMacaroon(h string) (*mac.Macaroon, error) {
 	return &m, nil
 }
 
+// refuse answers the way LND answers a call it will not let through, whether
+// its own macaroon check or a middleware said no: a plain error, which the
+// REST gateway turns into HTTP 500 with gRPC code 2 (not 401 or 403, and not
+// code 7 or 16). A streaming endpoint wraps the object as {"error": {...}}.
+func refuse(w http.ResponseWriter, r *http.Request, msg string) {
+	obj := map[string]any{"code": 2, "message": msg, "details": []any{}}
+	var body []byte
+	if strings.HasPrefix(r.URL.Path, "/v2/router/") || r.URL.Path == "/v1/invoices/subscribe" {
+		body, _ = json.Marshal(map[string]any{"error": obj})
+	} else {
+		body, _ = json.Marshal(obj)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write(body)
+}
+
 func (f *fakeLND) authMac(w http.ResponseWriter, r *http.Request) (*mac.Macaroon, bool) {
 	h := r.Header.Get("Grpc-Metadata-macaroon")
 	if h == "" {
-		http.Error(w, `{"code":16,"message":"expected 1 macaroon, got 0"}`, 401)
+		refuse(w, r, "expected 1 macaroon, got 0")
 		return nil, false
 	}
 	m, err := f.checkMacaroon(h)
 	if err != nil {
-		http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+		refuse(w, r, err.Error())
 		return nil, false
 	}
 	return m, true
@@ -311,6 +436,19 @@ func (f *fakeLND) authMac(w http.ResponseWriter, r *http.Request) (*mac.Macaroon
 func (f *fakeLND) auth(w http.ResponseWriter, r *http.Request) bool {
 	_, ok := f.authMac(w, r)
 	return ok
+}
+
+// adminOnly is auth for the methods no baked credential covers.
+func (f *fakeLND) adminOnly(w http.ResponseWriter, r *http.Request) bool {
+	m, ok := f.authMac(w, r)
+	if !ok {
+		return false
+	}
+	if string(m.Id()) != "admin" {
+		refuse(w, r, "permission denied")
+		return false
+	}
+	return true
 }
 
 func (f *fakeLND) adminMacaroonFile(t *testing.T, dir string) string {

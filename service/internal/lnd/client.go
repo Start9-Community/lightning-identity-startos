@@ -43,10 +43,60 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("lnd: HTTP %d code %d: %s", e.Status, e.Code, e.Message)
 }
 
-// IsPermissionDenied reports whether LND refused the macaroon.
+// errorFrom reads a non-2xx answer. LND answers a unary endpoint with
+// {"code": .., "message": ..} and a streaming one with the same object
+// wrapped as {"error": {..}}; both are read here, so that no caller sees the
+// wrapper where it expected the message.
+func errorFrom(status int, raw []byte) *Error {
+	e := &Error{Status: status}
+	var env struct {
+		Error *Error `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) == nil && env.Error != nil {
+		e.Code, e.Message = env.Error.Code, env.Error.Message
+	} else {
+		_ = json.Unmarshal(raw, e)
+	}
+	if e.Message == "" {
+		e.Message = strings.TrimSpace(string(raw))
+	}
+	return e
+}
+
+// macaroonRefusals are the ways LND's macaroon check starts its message. The
+// check runs before the method's handler, so a request answered like this
+// did nothing at all. LND returns these as plain errors, which reach a REST
+// client as HTTP 500 with gRPC code 2 (Unknown): the text is the only thing
+// that tells them from any other failure. In order: the root key the
+// macaroon was baked under no longer exists (it was revoked); its signature
+// or one of its caveats does not hold (which includes an expired one); it
+// does not cover the method; no macaroon was sent; it carries a custom
+// caveat no middleware is registered for.
+var macaroonRefusals = []string{
+	"cannot get macaroon",
+	"verification failed",
+	"permission denied",
+	"expected 1 macaroon",
+	"cannot accept macaroon",
+}
+
+// IsPermissionDenied reports whether LND refused the macaroon itself. The
+// status codes are what a gRPC service would be expected to send; the
+// messages are what LND sends (see macaroonRefusals).
 func IsPermissionDenied(err error) bool {
 	var e *Error
-	return errors.As(err, &e) && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden || e.Code == 7)
+	if !errors.As(err, &e) {
+		return false
+	}
+	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden || e.Code == 7 || e.Code == 16 {
+		return true
+	}
+	for _, prefix := range macaroonRefusals {
+		if strings.HasPrefix(e.Message, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // New builds a client for baseURL (https://host:port) that trusts only the PEM
@@ -129,12 +179,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, tim
 		return err
 	}
 	if res.StatusCode/100 != 2 {
-		e := &Error{Status: res.StatusCode}
-		_ = json.Unmarshal(raw, e)
-		if e.Message == "" {
-			e.Message = strings.TrimSpace(string(raw))
-		}
-		return e
+		return errorFrom(res.StatusCode, raw)
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -161,12 +206,7 @@ func (c *Client) stream(ctx context.Context, path string, fn func(json.RawMessag
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		e := &Error{Status: res.StatusCode}
-		_ = json.Unmarshal(raw, e)
-		if e.Message == "" {
-			e.Message = strings.TrimSpace(string(raw))
-		}
-		return e
+		return errorFrom(res.StatusCode, raw)
 	}
 	sc := bufio.NewScanner(res.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)

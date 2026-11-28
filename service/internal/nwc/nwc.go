@@ -111,13 +111,55 @@ func Expiration(ev *nostr.Event) (time.Time, bool) {
 	return time.Unix(secs, 0), true
 }
 
+// RequestWindow is how far a request's own timestamp may be from this
+// service's clock, either way, for the request to be run. NIP-47 sets no
+// limit; this one is here because a request is a signed instruction that
+// stays valid forever unless the receiver decides otherwise.
+//
+// It is not what stops a request running twice. That is the record of its
+// id, written to the database before it runs (see store.ClaimRequest) and
+// kept until the window has passed it; the window is what lets that record
+// be thrown away. What the window itself bounds is a request arriving late
+// for the first time: a relay that held a payment request back cannot have
+// it run more than this long after the wallet sent it. Core cannot tell a
+// late request from a wallet whose clock is slow, so the allowance for one
+// is the allowance for the other. Five minutes takes in a badly kept clock
+// and a slow relay together; a wallet that wants a tighter deadline sets a
+// NIP-40 expiration, which is checked as well. A var so tests can shorten it.
+var RequestWindow = 5 * time.Minute
+
+// SubscribeLookback is how far back a new subscription asks a relay to look,
+// so that a request which arrived while the subscription was restarting is
+// picked up. Shorter than RequestWindow on purpose: that one makes room for
+// a wrong clock, this one decides how old a request core goes looking for
+// after its own connection was down.
+const SubscribeLookback = 2 * time.Minute
+
+// requestTiming says why a request's timestamp rules it out, or "".
+// notBefore is when this process began serving: nothing older is run, since
+// a request from before then may have been answered by the process before
+// this one (its record is in the database too; this is the second lock).
+func requestTiming(created, now, notBefore time.Time) string {
+	switch {
+	case created.Before(now.Add(-RequestWindow)):
+		return "too old"
+	case created.After(now.Add(RequestWindow)):
+		return "dated in the future"
+	case created.Before(notBefore):
+		return "from before this service started"
+	}
+	return ""
+}
+
 // InfoRepublish is how often every identity's info event is resent even
 // when nothing changed. A var so tests can shorten it.
 var InfoRepublish = 10 * time.Minute
 
 // New builds the service and registers it with core for settle events.
 func New(c *core.Service, log *slog.Logger) *Service {
-	s := &Service{core: c, log: log, seen: map[string]time.Time{}, restart: make(chan struct{}, 1), started: time.Now()}
+	// Whole seconds, like the timestamps it is compared with: a request
+	// sent in the second this process started is not from before it.
+	s := &Service{core: c, log: log, seen: map[string]time.Time{}, restart: make(chan struct{}, 1), started: time.Now().Truncate(time.Second)}
 	c.SetNWC(s)
 	return s
 }
@@ -183,9 +225,10 @@ func (s *Service) subscribe(ctx context.Context) {
 	// Look back two minutes, so a request that arrived while this
 	// subscription was restarting is picked up (the relay keeps requests
 	// for a minute, and `seen` drops the ones already handled) — but never
-	// to before this process started: `seen` begins empty then, and a
-	// request answered by the previous process must not be run again.
-	lookback := time.Now().Add(-2 * time.Minute)
+	// to before this process started. The filter is a request to the
+	// relay, not a guarantee: handle() checks every event's timestamp
+	// itself, and the database remembers the requests already run.
+	lookback := time.Now().Add(-SubscribeLookback)
 	if lookback.Before(s.started) {
 		lookback = s.started
 	}
@@ -217,7 +260,10 @@ func (s *Service) alreadySeen(id string) bool {
 	now := time.Now()
 	if len(s.seen) > 4096 {
 		for k, t := range s.seen {
-			if now.Sub(t) > 10*time.Minute {
+			// A request can be accepted for at most twice the window
+			// after it was first seen (first seen at its earliest, still
+			// good at its latest), so nothing younger may be forgotten.
+			if now.Sub(t) > 2*RequestWindow {
 				delete(s.seen, k)
 			}
 		}
@@ -260,6 +306,14 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 		s.log.Info("nwc: expired request ignored", "id", ev.ID, "pubkey", ev.PubKey, "expired_at", exp.UTC().Format(time.RFC3339))
 		return
 	}
+	// The same for a request whose own timestamp is outside the window. A
+	// relay is asked for recent requests only, but nothing makes it comply,
+	// and the signature on a request from last month is as good as ever.
+	now := time.Now()
+	if why := requestTiming(ev.CreatedAt.Time(), now, s.started); why != "" {
+		s.log.Warn("nwc: request ignored, "+why+" (a wallet whose clock is wrong looks the same as a replayed request)", "id", ev.ID, "pubkey", ev.PubKey, "created_at", ev.CreatedAt.Time().UTC().Format(time.RFC3339), "now", now.UTC().Format(time.RFC3339), "window", RequestWindow.String())
+		return
+	}
 	if target == "" {
 		s.log.Warn("nwc: request without p tag", "id", ev.ID, "pubkey", ev.PubKey)
 		return
@@ -272,6 +326,21 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 	conn, err := s.core.Store().GetConnectionByClient(ev.PubKey)
 	if err != nil || conn.IdentityID != id.ID {
 		s.log.Warn("nwc: request from unpaired client", "id", ev.ID, "pubkey", ev.PubKey, "identity", id.Name)
+		return
+	}
+	// Run once. `seen` already drops a request delivered twice by the
+	// subscription, but it lives in memory and starts empty; this record is
+	// on disk. It is written for paired clients only, so a stranger cannot
+	// fill the database, and before anything is answered, so a replay gets
+	// no second reply either. If it cannot be written the request is not
+	// run: without the record nothing would stop it running twice.
+	first, err := s.core.Store().ClaimRequest(ev.ID, ev.CreatedAt.Time().Add(RequestWindow), now)
+	if err != nil {
+		s.log.Error("nwc: request not run, it could not be recorded", "id", ev.ID, "err", err)
+		return
+	}
+	if !first {
+		s.log.Warn("nwc: request ignored, it has been handled before", "id", ev.ID, "pubkey", ev.PubKey, "identity", id.Name, "relay", relayURL)
 		return
 	}
 	svcSK, err := s.core.NWCSecret(id)
@@ -314,8 +383,8 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 		s.log.Info("nwc: request", "method", req.Method, "identity", id.Name, "connection", conn.Label, "client", ev.PubKey, "encryption", scheme, "ok", true)
 		res.Result = result
 	}
-	now := time.Now().UTC()
-	conn.LastUsedAt = &now
+	used := time.Now().UTC()
+	conn.LastUsedAt = &used
 	_ = s.core.Store().PutConnection(conn)
 	s.respond(ctx, id, conn, ev, scheme, relayURL, res)
 }
@@ -1245,7 +1314,8 @@ func urlEscape(s string) string {
 }
 
 // HandleForTest feeds one raw event through the same path the subscription
-// uses (signature, NIP-40, pairing, decrypt, dispatch, respond).
+// uses (signature, NIP-40, timestamp, pairing, run-once, decrypt, dispatch,
+// respond). It skips only the in-memory `seen` check in front of it.
 func (s *Service) HandleForTest(ctx context.Context, ev *nostr.Event, relayURL string) {
 	s.handle(ctx, ev, relayURL)
 }

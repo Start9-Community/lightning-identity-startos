@@ -23,6 +23,13 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   Each lives in a folder only its server's uid can write (`run/guard/`, `run/core/`) and is
   mounted only where it is dialled; never make one writable by another uid, or that process
   can bind the path first and impersonate the server to its clients.
+- The guard bakes under two LND root keys of its own (`guard.ReceiveRootKeyID`,
+  `guard.SpendRootKeyID`), never key 0, deletes both before its first bake and the spend key
+  whenever sending goes off. Do not bake anything under key 0 or add a bake that skips the
+  deletion: revoking this service's credentials must never require LND's Revoke Macaroons.
+- The fake LND in `internal/e2e` answers a refused macaroon as LND does (HTTP 500, code 2,
+  LND's wording). Keep it that way; `lnd.IsPermissionDenied` goes by that wording because
+  LND gives it nothing else.
 - `go build` in the sandbox uses `-modfile=.sandbox/go.mod`; the real `go.mod` carries no
   replaces. Run `go mod tidy` on a machine with module access before a release.
 - `service/internal/admin/static/icon.svg` is a copy of the root `icon.svg` (the Admin UI
