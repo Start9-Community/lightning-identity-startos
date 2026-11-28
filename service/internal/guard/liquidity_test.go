@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 )
 
 func ch(alias string, active bool, local, remote, localReserve, remoteReserve int64) lnd.Channel {

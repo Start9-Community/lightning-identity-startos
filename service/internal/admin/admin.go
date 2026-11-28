@@ -27,12 +27,12 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	qrcode "github.com/skip2/go-qrcode"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
-	"github.com/lundog/lightning-identity-startos/service/internal/pw"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/pw"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 //go:embed templates/*.html

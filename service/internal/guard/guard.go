@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/macaroon"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/macaroon"
 )
 
 // ReceiveMethods is the complete URI set the receive credential grants. It is

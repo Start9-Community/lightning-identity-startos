@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 )
 
 func testAdmin(t *testing.T) *Server {

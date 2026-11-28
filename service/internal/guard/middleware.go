@@ -13,9 +13,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/lndgrpc"
-	lnrpc "github.com/lundog/lightning-identity-startos/service/internal/lndrpc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lndrpc/routerrpc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndgrpc"
+	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc"
 )
 
 // MiddlewareName is both the registered middleware name and the custom caveat

@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // Payment limits core applies before the guard ever sees a request. They are

@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/guard"
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
 )
 
 func main() {

@@ -27,8 +27,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	mac "gopkg.in/macaroon.v2"
 
-	lnrpc "github.com/lundog/lightning-identity-startos/service/internal/lndrpc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lndrpc/routerrpc"
+	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc"
 )
 
 // fakeGRPC is the gRPC face of the fake LND: GetInfo, BakeMacaroon,

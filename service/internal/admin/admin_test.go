@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
-	"github.com/lundog/lightning-identity-startos/service/internal/pw"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/pw"
 )
 
 // The templates are parsed at construction but executed only per request, so

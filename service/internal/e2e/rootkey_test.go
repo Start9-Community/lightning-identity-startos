@@ -15,8 +15,8 @@ import (
 
 	mac "gopkg.in/macaroon.v2"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/guard"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 )
 
 // LND signs its own macaroons (admin, invoice, readonly) with root key 0, and

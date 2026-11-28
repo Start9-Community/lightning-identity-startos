@@ -20135,8 +20135,8 @@ const file_lightning_proto_rawDesc = "" +
 	"\x10SendOnionMessage\x12\x1e.lnrpc.SendOnionMessageRequest\x1a\x1f.lnrpc.SendOnionMessageResponse\x12[\n" +
 	"\x16SubscribeOnionMessages\x12$.lnrpc.SubscribeOnionMessagesRequest\x1a\x19.lnrpc.OnionMessageUpdate0\x01\x12D\n" +
 	"\vListAliases\x12\x19.lnrpc.ListAliasesRequest\x1a\x1a.lnrpc.ListAliasesResponse\x12_\n" +
-	"\x14LookupHtlcResolution\x12\".lnrpc.LookupHtlcResolutionRequest\x1a#.lnrpc.LookupHtlcResolutionResponseB\x95\x01\n" +
-	"\tcom.lnrpcB\x0eLightningProtoP\x01ZDgithub.com/lundog/lightning-identity-startos/service/internal/lndrpc\xa2\x02\x03LXX\xaa\x02\x05Lnrpc\xca\x02\x05Lnrpc\xe2\x02\x11Lnrpc\\GPBMetadata\xea\x02\x05Lnrpcb\x06proto3"
+	"\x14LookupHtlcResolution\x12\".lnrpc.LookupHtlcResolutionRequest\x1a#.lnrpc.LookupHtlcResolutionResponseB\x9f\x01\n" +
+	"\tcom.lnrpcB\x0eLightningProtoP\x01ZNgithub.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc\xa2\x02\x03LXX\xaa\x02\x05Lnrpc\xca\x02\x05Lnrpc\xe2\x02\x11Lnrpc\\GPBMetadata\xea\x02\x05Lnrpcb\x06proto3"
 
 var (
 	file_lightning_proto_rawDescOnce sync.Once

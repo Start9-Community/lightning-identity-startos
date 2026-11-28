@@ -21,11 +21,11 @@ import (
 
 	"github.com/nbd-wtf/go-nostr"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/identity"
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // Config is what core is told at start.

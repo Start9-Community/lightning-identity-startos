@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // LND's invoice stream is how a payment is normally learned, but a stream

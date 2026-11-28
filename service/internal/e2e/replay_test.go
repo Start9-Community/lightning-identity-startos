@@ -10,8 +10,8 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // A wallet request is a signed instruction, and the signature never goes

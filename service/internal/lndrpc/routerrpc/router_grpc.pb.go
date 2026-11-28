@@ -8,7 +8,7 @@ package routerrpc
 
 import (
 	context "context"
-	lndrpc "github.com/lundog/lightning-identity-startos/service/internal/lndrpc"
+	lndrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
 	grpc "google.golang.org/grpc"
 	codes "google.golang.org/grpc/codes"
 	status "google.golang.org/grpc/status"
