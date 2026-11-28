@@ -28,3 +28,21 @@ func TestRequestTiming(t *testing.T) {
 		}
 	}
 }
+
+// The relay must be asked for every request handle() could run, and for
+// enough beyond that for handle() to be the one that refuses, and logs, a
+// request from a wallet whose clock is wrong. A filter narrower than the
+// window makes the relay the judge, and it judges in silence.
+func TestSubscriptionAsksForMoreThanItWillRun(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	since := subscribeSince(now).Time()
+	if !since.Before(now.Add(-2 * RequestWindow)) {
+		t.Fatalf("the subscription reaches back to %s; a request %s old would be dropped by the relay, unseen", now.Sub(since), 2*RequestWindow)
+	}
+	// Everything the filter admits beyond the window is refused by name.
+	for _, age := range []time.Duration{RequestWindow + time.Second, 10 * time.Minute, SubscribeLookback} {
+		if why := requestTiming(now.Add(-age), now, now.Add(-24*time.Hour)); why != "too old" {
+			t.Errorf("a request %s old: %q, want \"too old\"", age, why)
+		}
+	}
+}

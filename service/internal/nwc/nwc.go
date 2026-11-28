@@ -128,12 +128,17 @@ func Expiration(ev *nostr.Event) (time.Time, bool) {
 // NIP-40 expiration, which is checked as well. A var so tests can shorten it.
 var RequestWindow = 5 * time.Minute
 
-// SubscribeLookback is how far back a new subscription asks a relay to look,
-// so that a request which arrived while the subscription was restarting is
-// picked up. Shorter than RequestWindow on purpose: that one makes room for
-// a wrong clock, this one decides how old a request core goes looking for
-// after its own connection was down.
-const SubscribeLookback = 2 * time.Minute
+// SubscribeLookback is how far back a subscription asks a relay to look. It
+// is much wider than RequestWindow on purpose. The filter is fixed when the
+// subscription opens, so whatever it leaves out the relay never sends, and a
+// request core never sees is one it cannot explain: a wallet whose clock was
+// ten minutes slow got no answer and no line in the log (found on a node,
+// 2026-11-28; the filter then reached back two minutes and never past this
+// process's start). So the relay is asked for everything core could accept
+// and for a good deal that it will refuse, and the refusing, with its reason,
+// is done in handle(). An hour is half of what the embedded relay itself
+// accepts as old; a clock further out than that is still met with silence.
+const SubscribeLookback = time.Hour
 
 // requestTiming says why a request's timestamp rules it out, or "".
 // notBefore is when this process began serving: nothing older is run, since
@@ -149,6 +154,11 @@ func requestTiming(created, now, notBefore time.Time) string {
 		return "from before this service started"
 	}
 	return ""
+}
+
+// subscribeSince is the `since` of a subscription opened at now.
+func subscribeSince(now time.Time) nostr.Timestamp {
+	return nostr.Timestamp(now.Add(-SubscribeLookback).Unix())
 }
 
 // InfoRepublish is how often every identity's info event is resent even
@@ -222,17 +232,12 @@ func (s *Service) subscribe(ctx context.Context) {
 	if len(pubkeys) == 0 {
 		return
 	}
-	// Look back two minutes, so a request that arrived while this
-	// subscription was restarting is picked up (the relay keeps requests
-	// for a minute, and `seen` drops the ones already handled) — but never
-	// to before this process started. The filter is a request to the
-	// relay, not a guarantee: handle() checks every event's timestamp
-	// itself, and the database remembers the requests already run.
-	lookback := time.Now().Add(-SubscribeLookback)
-	if lookback.Before(s.started) {
-		lookback = s.started
-	}
-	since := nostr.Timestamp(lookback.Unix())
+	// The filter is only what the relay is asked to send; which requests
+	// run is decided in handle(), event by event, where a refusal is
+	// logged with its reason. See SubscribeLookback for why it is wide.
+	// `seen` drops what this process has handled, the database what an
+	// earlier one did, so asking again for old requests runs nothing twice.
+	since := subscribeSince(time.Now())
 	filter := nostr.Filter{Kinds: []int{KindRequest}, Tags: nostr.TagMap{"p": pubkeys}, Since: &since}
 	pool := s.core.Publisher().Pool()
 	s.log.Info("nwc: subscribed", "services", len(pubkeys), "relays", relays)
