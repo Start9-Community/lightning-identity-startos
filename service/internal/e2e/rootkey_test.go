@@ -15,6 +15,7 @@ import (
 
 	mac "gopkg.in/macaroon.v2"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 )
@@ -299,5 +300,130 @@ func TestARevokedCredentialFailsThePaymentCleanly(t *testing.T) {
 	}
 	if bal.Available != 1_000_000 || bal.InFlight != 0 {
 		t.Fatalf("balance after a refused payment: %d msat available, %d in flight; want all 1000000 available", bal.Available, bal.InFlight)
+	}
+}
+
+// TestTheGuardLeavesAtOnceWhenItsMacaroonIsRevoked: LND's Revoke Macaroons
+// regenerates every root key and restarts LND. The guard holds the admin
+// macaroon in memory, so the only cure is to exit and be started again to
+// read the new file. On a real node it did not: nothing made it look until
+// its next hourly pass, and for that hour nothing in the service could reach
+// LND. The broken middleware stream is the signal that arrives at once.
+func TestTheGuardLeavesAtOnceWhenItsMacaroonIsRevoked(t *testing.T) {
+	guard.ExitPause = 0
+	dir := t.TempDir()
+	sockDir, _ := os.MkdirTemp("/tmp", "li")
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	f := newFakeLND(t, dir)
+	grpcFake := f.startGRPC(t, f.leaf)
+	adminHex, err := guard.ReadMacaroonHex(f.adminMacaroonFile(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan int, 8)
+	_, cidr, _ := net.ParseCIDR("127.0.0.0/8")
+	g, err := guard.New(guard.Config{
+		LNDRestURL: f.srv.URL, LNDGRPCAddress: grpcFake.addr, LNDCAFile: f.caFile, AdminMacaroonHex: adminHex,
+		CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(sockDir, "g.sock"),
+		AllowedUIDs: []uint32{uint32(os.Getuid())}, IPRange: cidr, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Exit: func(code int) {
+			select {
+			case exited <- code:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = g.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+		time.Sleep(50 * time.Millisecond)
+	})
+	waitFor(t, "middleware registered", 10*time.Second, func() bool { return grpcFake.registered() == guard.MiddlewareName })
+	waitFor(t, "receive credential", 10*time.Second, func() bool {
+		st, err := os.Stat(filepath.Join(dir, "credentials", "recv.macaroon"))
+		return err == nil && st.Size() > 0
+	})
+	// A restart of LND alone is not a reason to leave.
+	grpcFake.dropMiddleware()
+	waitFor(t, "middleware gone", 5*time.Second, func() bool { return grpcFake.registered() == "" })
+	waitFor(t, "middleware registered again after a plain restart", 10*time.Second, func() bool { return grpcFake.registered() == guard.MiddlewareName })
+	select {
+	case code := <-exited:
+		t.Fatalf("the guard exited (%d) though LND accepts its macaroon", code)
+	default:
+	}
+	// The rotation: every root key new, LND restarted.
+	f.mu.Lock()
+	f.adminRevoked = true
+	f.mu.Unlock()
+	grpcFake.dropMiddleware()
+	select {
+	case code := <-exited:
+		if code != 3 {
+			t.Fatalf("exit code %d, want 3", code)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("LND refuses the guard's macaroon and the guard is still running, waiting for its hourly pass")
+	}
+}
+
+// TestACredentialLNDStopsAcceptingIsBakedAgain: a credential can die long
+// before it expires, with its file still in place. Here its root key is
+// deleted behind the guard's back, as `lncli deletemacaroonid` would. Core is
+// the one LND tells; core tells the guard; the guard asks LND itself and
+// bakes another. Without that the service stayed down until the credential
+// neared expiry, most of a day later, or until someone ran Rebake Credentials.
+func TestACredentialLNDStopsAcceptingIsBakedAgain(t *testing.T) {
+	core.GuardAskEvery = 0
+	r := newSendingRig(t, 1_000_000, 10_000_000)
+	if _, err := r.svc.Adjust(r.alice, 1_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
+	}
+	bakes := func(key string) int {
+		n := 0
+		for _, e := range r.lnd.keys() {
+			if e == "bake "+key {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range []struct {
+		name, key, method string
+		params            func() any
+	}{
+		{"receive", recvKey, "make_invoice", func() any { return map[string]any{"amount": 21000, "description": "after the key went"} }},
+		{"spend", spendKey, "pay_invoice", func() any { return map[string]any{"invoice": makeFakeInvoice(50_000, false)} }},
+	} {
+		if code, msg := r.call(c.method, c.params()); code != "" {
+			t.Fatalf("%s before: %s %s", c.method, code, msg)
+		}
+		before := bakes(c.key)
+		r.lnd.mu.Lock()
+		delete(r.lnd.rootKeys, c.key)
+		r.lnd.mu.Unlock()
+		// The first call after is the one that finds out, and fails.
+		if code, _ := r.call(c.method, c.params()); code == "" {
+			t.Fatalf("%s worked on a credential whose root key is gone", c.method)
+		}
+		waitFor(t, "the "+c.name+" credential is baked again", 10*time.Second, func() bool {
+			if bakes(c.key) == before {
+				return false
+			}
+			code, _ := r.call(c.method, c.params())
+			return code == ""
+		})
+		if pend, _ := r.svc.Store().PendingPayments(); len(pend) != 0 {
+			t.Fatalf("a payment refused for the dead %s credential was left pending", c.name)
+		}
 	}
 }

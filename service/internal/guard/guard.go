@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,8 @@ type Config struct {
 	AllowedUIDs      []uint32 // peers that may call the socket (core)
 	IPRange          *net.IPNet
 	Log              *slog.Logger
+	// Exit replaces os.Exit, for tests.
+	Exit func(code int)
 }
 
 // Status is what the guard reports about itself; the same document is written
@@ -325,14 +328,7 @@ func (g *Guard) ensure(ctx context.Context) {
 	if info, err := cli.GetInfo(ctx); err == nil {
 		g.update(func(s *Status) { s.NodePubkey = info.IdentityPubkey })
 	} else if lnd.IsPermissionDenied(err) {
-		// The node stopped accepting admin.macaroon: a rotation. With a file
-		// path the next read picks the new file up; with a preloaded
-		// macaroon only a restart can, so exit and let the runtime do it.
-		g.fail(fmt.Errorf("admin macaroon rejected (rotated?): %w", err))
-		if g.cfg.AdminMacaroonHex != "" {
-			g.log.Error("guard: admin macaroon rejected and held in memory; exiting so the runtime restarts the guard to reload it")
-			g.exit(3)
-		}
+		g.adminRejected(ctx, err)
 		g.retrySoon()
 		return
 	}
@@ -347,7 +343,7 @@ func (g *Guard) ensure(ctx context.Context) {
 	spendKeyClean := g.revokeSpendKeyIfOwed(ctx, cli)
 
 	st := g.snapshot()
-	if st.ReceiveExpires.IsZero() || time.Until(st.ReceiveExpires) <= RenewBefore || !fileExists(g.receivePath()) {
+	if st.ReceiveExpires.IsZero() || time.Until(st.ReceiveExpires) <= RenewBefore || !fileExists(g.receivePath()) || g.receiveRefused(ctx) {
 		if err := g.bakeReceive(ctx, cli); err != nil {
 			g.fail(fmt.Errorf("bake receive credential: %w", err))
 			g.retrySoon()
@@ -402,7 +398,7 @@ func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) boo
 			sameNonce = true
 		}
 	}
-	if fresh && sameNonce {
+	if fresh && sameNonce && !g.spendRefused(ctx) {
 		return true
 	}
 	if err := g.bakeSpend(ctx, cli, nonce); err != nil {
@@ -411,6 +407,67 @@ func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) boo
 		return false
 	}
 	return true
+}
+
+// adminRejected is what the guard does when LND refuses admin.macaroon: the
+// node rotated its root keys (its Revoke Macaroons action). With a file path
+// the next read picks the new file up. With the macaroon held in memory,
+// which is how the package runs it, only a restart can, so the guard exits
+// and the runtime starts it again as root to read the new file.
+//
+// It is called from the two places that use the admin macaroon: the renewal
+// pass, and the middleware registration. The second matters because it is
+// the one that notices at once: LND restarts when it rotates, the middleware
+// stream breaks, and the guard is refused when it registers again a few
+// seconds later. The renewal pass alone would have found out at its next
+// hourly tick, and until then nothing in the service could reach LND (found
+// on a node, 2026-11-28).
+func (g *Guard) adminRejected(ctx context.Context, err error) {
+	g.fail(fmt.Errorf("admin macaroon rejected (rotated?): %w", err))
+	if g.cfg.AdminMacaroonHex == "" {
+		return
+	}
+	g.log.Error("guard: admin macaroon rejected and held in memory; exiting so the runtime restarts the guard to reload it", "in", ExitPause.String())
+	// LND writes the new macaroon out for its dependents a moment after it
+	// starts refusing the old one. Leaving at once would only read the old
+	// file again.
+	sleep(ctx, ExitPause)
+	if ctx.Err() == nil {
+		g.exit(3)
+	}
+}
+
+// receiveRefused reports whether LND refuses the receive credential on disk.
+// Nothing but LND can say: the file is there and far from expiry, and its
+// root key may still have been deleted with lncli, or regenerated along with
+// every other. Any other failure (LND restarting, a timeout) is not a
+// refusal and leaves the credential alone.
+func (g *Guard) receiveRefused(ctx context.Context) bool {
+	probe, err := lnd.New(g.cfg.LNDRestURL, g.cfg.LNDCAFile, g.receivePath())
+	if err != nil {
+		return false
+	}
+	if _, err := probe.GetInfo(ctx); lnd.IsPermissionDenied(err) {
+		g.log.Warn("guard: LND refuses the receive credential; baking another", "err", err)
+		return true
+	}
+	return false
+}
+
+// spendRefused is the same question for the spend credential, asked with the
+// one harmless call it allows: looking up a payment that does not exist. It
+// is only asked while the middleware is registered, since without it LND
+// refuses the credential for that reason alone.
+func (g *Guard) spendRefused(ctx context.Context) bool {
+	probe, err := lnd.New(g.cfg.LNDRestURL, g.cfg.LNDCAFile, g.spendPath())
+	if err != nil {
+		return false
+	}
+	if _, err := probe.TrackPayment(ctx, strings.Repeat("00", 32)); lnd.IsPermissionDenied(err) && !strings.Contains(err.Error(), "guard:") {
+		g.log.Warn("guard: LND refuses the spend credential; baking another", "err", err)
+		return true
+	}
+	return false
 }
 
 // rotateRootKeys deletes both root keys, once per run of the guard, so that
@@ -568,10 +625,18 @@ func (g *Guard) adminMacaroon() (string, error) {
 // which reads admin.macaroon before dropping privileges.
 func ReadMacaroonHex(path string) (string, error) { return readMacaroonHex(path) }
 
-// exit is os.Exit, replaceable in tests.
-var exitFunc = os.Exit
+// ExitPause is how long the guard waits between deciding to exit over a
+// rejected admin macaroon and exiting. A var so tests need not wait.
+var ExitPause = 5 * time.Second
 
-func (g *Guard) exit(code int) { exitFunc(code) }
+// exit leaves the process, or tells the test that it would have.
+func (g *Guard) exit(code int) {
+	if g.cfg.Exit != nil {
+		g.cfg.Exit(code)
+		return
+	}
+	os.Exit(code)
+}
 
 func readMacaroonHex(path string) (string, error) {
 	raw, err := os.ReadFile(path)

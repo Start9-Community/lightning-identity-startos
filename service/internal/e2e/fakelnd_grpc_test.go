@@ -48,6 +48,7 @@ type fakeGRPC struct {
 	nextReq  uint64
 	pending  map[uint64]chan *lnrpc.InterceptFeedback
 	payments map[string]*fakePayment
+	drop     chan struct{} // closed to end the middleware stream, then replaced
 }
 
 type fakePayment struct {
@@ -161,7 +162,7 @@ func (g *fakeGRPC) trackPaymentREST(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeLND) startGRPC(t *testing.T, leaf tls.Certificate) *fakeGRPC {
 	t.Helper()
-	g := &fakeGRPC{lnd: f, pending: map[uint64]chan *lnrpc.InterceptFeedback{}, payments: map[string]*fakePayment{}}
+	g := &fakeGRPC{lnd: f, pending: map[uint64]chan *lnrpc.InterceptFeedback{}, payments: map[string]*fakePayment{}, drop: make(chan struct{})}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -248,19 +249,55 @@ func (g *fakeGRPC) RegisterRPCMiddleware(stream lnrpc.Lightning_RegisterRPCMiddl
 		}
 		g.mu.Unlock()
 	}()
-	for {
-		res, err := stream.Recv()
-		if err != nil {
-			return err
+	// Recv blocks, so it runs on its own goroutine and this one can end
+	// the stream when the test says LND went away.
+	type msg struct {
+		res *lnrpc.RPCMiddlewareResponse
+		err error
+	}
+	in := make(chan msg)
+	go func() {
+		for {
+			res, err := stream.Recv()
+			select {
+			case in <- msg{res, err}:
+			case <-stream.Context().Done():
+				return
+			}
+			if err != nil {
+				return
+			}
 		}
-		g.mu.Lock()
-		ch := g.pending[res.GetRefMsgId()]
-		delete(g.pending, res.GetRefMsgId())
-		g.mu.Unlock()
-		if ch != nil {
-			ch <- res.GetFeedback()
+	}()
+	g.mu.Lock()
+	drop := g.drop
+	g.mu.Unlock()
+	for {
+		select {
+		case <-drop:
+			return status.Error(codes.Unavailable, "error reading from server: EOF")
+		case m := <-in:
+			if m.err != nil {
+				return m.err
+			}
+			g.mu.Lock()
+			ch := g.pending[m.res.GetRefMsgId()]
+			delete(g.pending, m.res.GetRefMsgId())
+			g.mu.Unlock()
+			if ch != nil {
+				ch <- m.res.GetFeedback()
+			}
 		}
 	}
+}
+
+// dropMiddleware ends the registered middleware stream, as an LND restart
+// does. The guard will register again.
+func (g *fakeGRPC) dropMiddleware() {
+	g.mu.Lock()
+	close(g.drop)
+	g.drop = make(chan struct{})
+	g.mu.Unlock()
 }
 
 // intercept sends one intercept message to the middleware and waits for its

@@ -444,7 +444,7 @@ func (c *Client) SendPaymentV2(ctx context.Context, req SendPaymentRequest) (*Pa
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		return nil, errorFrom(res.StatusCode, raw)
+		return nil, c.refused(errorFrom(res.StatusCode, raw))
 	}
 	sc := bufio.NewScanner(res.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)

@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndgrpc"
 	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc"
@@ -72,12 +73,29 @@ func (g *Guard) runMiddleware(ctx context.Context) {
 		}
 		if err != nil {
 			g.log.Warn("guard: middleware stream ended", "err", err)
+			// Registration uses the admin macaroon. If that is what LND
+			// refused, waiting and trying again will never work.
+			if refusedOverGRPC(err) {
+				g.adminRejected(ctx, err)
+			}
 		}
 		sleep(ctx, backoff)
 		if backoff < time.Minute {
 			backoff *= 2
 		}
 	}
+}
+
+// refusedOverGRPC reports whether err is, or wraps, a gRPC status in which
+// LND's macaroon check refuses the caller. The message of the status itself
+// is what is examined: an error wrapped on the way up has more in front.
+func refusedOverGRPC(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if s, ok := e.(interface{ GRPCStatus() *status.Status }); ok && lnd.IsRefusalText(s.GRPCStatus().Message()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Guard) serveMiddleware(ctx context.Context) error {

@@ -76,6 +76,7 @@ func (s *Service) spendLND() (*lnd.Client, error) {
 	if err := c.LoadMacaroon(filepath.Join(s.cfg.CredentialsDir, "spend.macaroon")); err != nil {
 		return nil, ErrSendingDisabled
 	}
+	c.OnRefused = s.credentialRefused
 	return c, nil
 }
 

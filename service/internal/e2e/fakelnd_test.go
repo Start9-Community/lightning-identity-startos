@@ -65,6 +65,10 @@ type fakeLND struct {
 
 	// deleteErr makes every root key deletion fail, and delete nothing.
 	deleteErr bool
+	// adminRevoked: LND has regenerated its root keys, as its Revoke
+	// Macaroons action makes it do, and the admin macaroon the guard read
+	// at start no longer verifies.
+	adminRevoked bool
 	// afterDecode runs when an invoice has been decoded, before the answer
 	// is sent: the moment between core reading an invoice and paying it.
 	afterDecode func()
@@ -376,6 +380,12 @@ func (f *fakeLND) checkMacaroon(h string) (*mac.Macaroon, error) {
 	if err := m.UnmarshalBinary(raw); err != nil {
 		return nil, errors.New("unmarshal v2: invalid macaroon")
 	}
+	f.mu.Lock()
+	revoked := f.adminRevoked
+	f.mu.Unlock()
+	if string(m.Id()) == "admin" && revoked {
+		return nil, errors.New("verification failed: signature mismatch after caveat verification")
+	}
 	if string(m.Id()) != "admin" {
 		key := f.rootKey
 		if id := rootKeyID(&m); id != "0" {
@@ -383,7 +393,8 @@ func (f *fakeLND) checkMacaroon(h string) (*mac.Macaroon, error) {
 			k, ok := f.rootKeys[id]
 			f.mu.Unlock()
 			if !ok {
-				return nil, errors.New("cannot get macaroon: root key with id " + id + " doesn't exist")
+				// Word for word what a node on LND 0.21 answers.
+				return nil, errors.New("cannot retrieve macaroon: cannot get macaroon: root key with id " + id + " doesn't exist")
 			}
 			key = k
 		}

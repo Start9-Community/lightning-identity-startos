@@ -141,7 +141,13 @@ func TestStreamErrorsAreUnwrapped(t *testing.T) {
 // not be mistaken for them.
 func TestIsPermissionDenied(t *testing.T) {
 	for msg, want := range map[string]bool{
-		"cannot get macaroon: root key with id 5507420089548628854 doesn't exist":                            true,
+		// As a node on LND 0.21 words it, over REST and over gRPC alike.
+		"cannot retrieve macaroon: cannot get macaroon: root key with id 5507420089548628854 doesn't exist": true,
+		"cannot get macaroon: root key with id 5507420089548628854 doesn't exist":                           true,
+		// A node that is restarting says these, with the same HTTP 500 and
+		// code 2. They are not refusals: the credential is fine.
+		"wallet locked, unlock it to enable full RPC access":                                                 false,
+		"the RPC server is in the process of starting up, but not yet ready to accept calls":                 false,
 		"verification failed: signature mismatch after caveat verification":                                  true,
 		`verification failed: caveat "time-before 2026-01-01T00:00:00Z" not satisfied: macaroon has expired`: true,
 		"permission denied":          true,
