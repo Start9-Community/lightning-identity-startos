@@ -245,18 +245,39 @@ func (s *Service) subscribe(ctx context.Context) {
 		if ev.Event == nil {
 			continue
 		}
-		if s.alreadySeen(ev.ID) {
-			continue
-		}
 		relayURL := ""
 		if ev.Relay != nil {
 			relayURL = ev.Relay.URL
 		}
-		// Detached from the subscription's context: that one is cancelled
-		// whenever identities change, and a request in the middle of a
-		// payment must run to its answer regardless.
-		go s.handle(context.WithoutCancel(ctx), ev.Event, relayURL)
+		s.receive(ctx, ev.Event, relayURL)
 	}
+}
+
+// receive is where an event from a relay comes in: it is checked to be the
+// event its id says it is, dropped if this process has seen it, and handed
+// to handle() otherwise.
+//
+// The id check comes first because everything after it goes by the id, and
+// the id is the one field of an event that its signature does not cover: the
+// signature is over a hash of the other fields, the id is supposed to be
+// that hash, and the library's CheckSignature recomputes the hash without
+// comparing it. A relay could deliver a paired client's fresh, validly
+// signed request again and again under a different id each time, and each
+// copy would be new to both records of what has been handled (review of #2,
+// 2026-11-29). An event whose id is not its hash is not that event. Checked
+// here as well as in handle(), so that a false id cannot even be remembered.
+func (s *Service) receive(ctx context.Context, ev *nostr.Event, relayURL string) {
+	if !ev.CheckID() {
+		s.log.Warn("nwc: event ignored, its id is not the hash of its contents", "id", ev.ID, "pubkey", ev.PubKey, "relay", relayURL)
+		return
+	}
+	if s.alreadySeen(ev.ID) {
+		return
+	}
+	// Detached from the subscription's context: that one is cancelled
+	// whenever identities change, and a request in the middle of a
+	// payment must run to its answer regardless.
+	go s.handle(context.WithoutCancel(ctx), ev, relayURL)
 }
 
 func (s *Service) alreadySeen(id string) bool {
@@ -300,6 +321,12 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 	// request from an unknown client is the first thing to look for when a
 	// wallet "does nothing".
 	s.log.Info("nostr: received", "kind", ev.Kind, "id", ev.ID, "pubkey", ev.PubKey, "p", target, "relay", relayURL, "created_at", ev.CreatedAt.Time().UTC().Format(time.RFC3339))
+	// The id first: the run-once record below is kept under it, and the
+	// signature check does not cover it (see receive).
+	if !ev.CheckID() {
+		s.log.Warn("nwc: event ignored, its id is not the hash of its contents", "id", ev.ID, "pubkey", ev.PubKey)
+		return
+	}
 	if ok, err := ev.CheckSignature(); err != nil || !ok {
 		s.log.Warn("nwc: bad signature", "id", ev.ID, "pubkey", ev.PubKey)
 		return
@@ -1319,10 +1346,16 @@ func urlEscape(s string) string {
 }
 
 // HandleForTest feeds one raw event through the same path the subscription
-// uses (signature, NIP-40, timestamp, pairing, run-once, decrypt, dispatch,
-// respond). It skips only the in-memory `seen` check in front of it.
+// uses (id, signature, NIP-40, timestamp, pairing, run-once, decrypt,
+// dispatch, respond). It skips only the in-memory `seen` check in front of it.
 func (s *Service) HandleForTest(ctx context.Context, ev *nostr.Event, relayURL string) {
 	s.handle(ctx, ev, relayURL)
+}
+
+// ReceiveForTest feeds one raw event in where the subscription does, `seen`
+// included. The handling runs on its own goroutine, as it does for a relay.
+func (s *Service) ReceiveForTest(ctx context.Context, ev *nostr.Event, relayURL string) {
+	s.receive(ctx, ev, relayURL)
 }
 
 // DispatchForTest runs one method as if it had arrived over the relay and

@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
@@ -60,14 +62,41 @@ func TestRequestRunsOnce(t *testing.T) {
 	// The ordinary case, then the same event again, as a relay that kept
 	// it would deliver it.
 	now := request("now", time.Now())
+	// The same request under ids that are not its own: the signature still
+	// verifies, because it does not cover the id. Each copy would be a new
+	// request to anything that goes by the id without checking it.
+	forged := *now
+	forged.ID = strings.Repeat("00", 32)
+	r.nwc.HandleForTest(r.ctx, &forged, "")
+	if n := ran("now"); n != 0 {
+		t.Fatalf("a request with a forged id was run %d times, want 0", n)
+	}
 	r.nwc.HandleForTest(r.ctx, now, "")
 	if n := ran("now"); n != 1 {
 		t.Fatalf("a fresh request was run %d times, want 1", n)
 	}
 	r.nwc.HandleForTest(r.ctx, now, "")
 	r.nwc.HandleForTest(r.ctx, now, "")
+	for _, id := range []string{strings.Repeat("11", 32), strings.Repeat("22", 32), ""} {
+		forged.ID = id
+		r.nwc.HandleForTest(r.ctx, &forged, "")
+	}
 	if n := ran("now"); n != 1 {
 		t.Fatalf("a repeated request was run %d times, want 1", n)
+	}
+
+	// A false id must not be remembered either. Here a copy of the request
+	// above arrives claiming the id of one the relay has not delivered
+	// yet; if that id went into the list of requests already seen, the
+	// real one would be dropped when it came.
+	next := request("next", time.Now())
+	poison := *now
+	poison.ID = next.ID
+	r.nwc.ReceiveForTest(r.ctx, &poison, "")
+	r.nwc.ReceiveForTest(r.ctx, next, "")
+	waitFor(t, "a request whose id a forged copy had claimed first", 5*time.Second, func() bool { return ran("next") == 1 })
+	if n := ran("now"); n != 1 {
+		t.Fatalf("the forged copy ran the request again (%d times)", n)
 	}
 
 	// Timestamps outside the window: an old request (the replay a relay
@@ -95,8 +124,22 @@ func TestRequestRunsOnce(t *testing.T) {
 	if n := ran("ahead"); n != 1 {
 		t.Fatalf("a request dated a minute ahead was run %d times, want 1 (a wallet's clock may be a little fast)", n)
 	}
-	restarted := nwc.New(r.svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// A real restart: the database is closed and opened again, so only
+	// what was written to it survives.
+	r.svc.Close()
+	reopened, err := core.New(r.svc.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reopened.Close)
+	r.svc = reopened
+	restarted := nwc.New(reopened, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	restarted.HandleForTest(r.ctx, ahead, "")
+	forged = *ahead
+	for _, id := range []string{strings.Repeat("33", 32), strings.Repeat("44", 32)} {
+		forged.ID = id
+		restarted.HandleForTest(r.ctx, &forged, "")
+	}
 	if n := ran("ahead"); n != 1 {
 		t.Fatalf("after a restart a replayed request was run again (%d times)", n)
 	}

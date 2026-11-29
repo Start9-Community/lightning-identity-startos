@@ -51,6 +51,15 @@ const (
 	RenewBefore   = 6 * time.Hour
 )
 
+// credentialProbeTimeout bounds the question "does LND still accept this
+// credential". The spend credential can only be tried on a streaming call,
+// which has no timeout of its own, and the renewal pass that asks runs on
+// the guard's one loop: without a bound, a connection that opened and then
+// said nothing would stop authorization polling, renewal and the deletion of
+// a spend key that is owed (review of #2, 2026-11-29). A var so a test need
+// not wait it out.
+var credentialProbeTimeout = 15 * time.Second
+
 // The LND root keys the two credentials are baked under. LND signs every
 // macaroon it issues by itself (admin, invoice, readonly) with root key 0,
 // and the only way to revoke one of those is to regenerate them all. A
@@ -463,6 +472,9 @@ func (g *Guard) spendRefused(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	// No answer in time is not a refusal: the credential is left alone.
+	ctx, cancel := context.WithTimeout(ctx, credentialProbeTimeout)
+	defer cancel()
 	if _, err := probe.TrackPayment(ctx, strings.Repeat("00", 32)); lnd.IsPermissionDenied(err) && !strings.Contains(err.Error(), "guard:") {
 		g.log.Warn("guard: LND refuses the spend credential; baking another", "err", err)
 		return true
