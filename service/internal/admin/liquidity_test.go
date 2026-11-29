@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 )
 
 func testAdmin(t *testing.T) *Server {
@@ -220,6 +220,7 @@ func TestSystemView(t *testing.T) {
 	var guard map[string]any
 	if err := json.Unmarshal([]byte(`{"lnd_state":"SERVER_ACTIVE","admin_macaroon_ok":true,"sending_enabled":true,"middleware_registered":true,
 		"receive_expires":"2031-01-02T03:04:05Z","receive_methods":["/lnrpc.Lightning/AddInvoice"],"receive_caveats":["time-before 2031-01-02T03:04:05Z"],
+		"receive_root_key_id":"5507420089548628854","spend_root_key_id":"5507420089566129764",
 		"spend_expires":"0001-01-01T00:00:00Z","spend_methods":["/routerrpc.Router/SendPaymentV2"]}`), &guard); err != nil {
 		t.Fatal(err)
 	}
@@ -229,6 +230,11 @@ func TestSystemView(t *testing.T) {
 	}
 	if v.Spend.Baked || v.Spend.Expires != "" || len(v.Spend.Methods) != 1 {
 		t.Errorf("a spend credential that was never baked shows as baked: %+v", v.Spend)
+	}
+	// The ids are strings in the status for this reason: as JSON numbers
+	// they would arrive here as float64 and lose their last digits.
+	if v.Receive.RootKey != "5507420089548628854" || v.Spend.RootKey != "5507420089566129764" {
+		t.Errorf("root keys: %q %q", v.Receive.RootKey, v.Spend.RootKey)
 	}
 	if v.LNDState != "SERVER_ACTIVE" || !v.AdminOK || !v.SendingEnabled || !v.Middleware {
 		t.Errorf("view: %+v", v)

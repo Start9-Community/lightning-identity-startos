@@ -15,12 +15,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/macaroon"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/macaroon"
 )
 
 // ReceiveMethods is the complete URI set the receive credential grants. It is
@@ -49,6 +51,37 @@ const (
 	RenewBefore   = 6 * time.Hour
 )
 
+// credentialProbeTimeout bounds the question "does LND still accept this
+// credential". The spend credential can only be tried on a streaming call,
+// which has no timeout of its own, and the renewal pass that asks runs on
+// the guard's one loop: without a bound, a connection that opened and then
+// said nothing would stop authorization polling, renewal and the deletion of
+// a spend key that is owed (review of #2, 2026-11-29). A var so a test need
+// not wait it out.
+var credentialProbeTimeout = 15 * time.Second
+
+// The LND root keys the two credentials are baked under. LND signs every
+// macaroon it issues by itself (admin, invoice, readonly) with root key 0,
+// and the only way to revoke one of those is to regenerate them all. A
+// macaroon baked under another id is revoked by deleting that id, which
+// touches nothing else on the node. So each credential gets a key of its own:
+//
+//   - both are deleted when the guard starts, before it bakes: whatever this
+//     service issued in an earlier run stops working, and Rebake Credentials
+//     (a restart) is a revocation as well as a renewal;
+//   - the spend key is deleted again whenever sending is turned off, so a
+//     copy of the spend credential is dead at LND itself, not only at the
+//     guard's middleware.
+//
+// The ids are the ASCII bytes of "LnIdRecv" and "LnIdSpnd" read as a
+// big-endian number: fixed, so the guard needs no record of what it baked,
+// and not a value another program would arrive at by counting from 1.
+// `lncli listmacaroonids` shows them in decimal.
+const (
+	ReceiveRootKeyID uint64 = 0x4c6e496452656376 // 5507420089548628854
+	SpendRootKeyID   uint64 = 0x4c6e496453706e64 // 5507420089566129764
+)
+
 // AuthPoll is how often the guard looks for a new authorization file. A
 // variable so tests can shorten it.
 var AuthPoll = 5 * time.Second
@@ -71,6 +104,8 @@ type Config struct {
 	AllowedUIDs      []uint32 // peers that may call the socket (core)
 	IPRange          *net.IPNet
 	Log              *slog.Logger
+	// Exit replaces os.Exit, for tests.
+	Exit func(code int)
 }
 
 // Status is what the guard reports about itself; the same document is written
@@ -83,6 +118,11 @@ type Status struct {
 	AdminMacaroonOK bool      `json:"admin_macaroon_ok"`
 	LastError       string    `json:"last_error,omitempty"`
 	LastErrorAt     time.Time `json:"last_error_at,omitempty"`
+
+	// The LND root keys the credentials are baked under, in decimal as
+	// `lncli listmacaroonids` prints them.
+	ReceiveRootKeyID string `json:"receive_root_key_id"`
+	SpendRootKeyID   string `json:"spend_root_key_id"`
 
 	ReceiveBakedAt time.Time `json:"receive_baked_at,omitempty"`
 	ReceiveExpires time.Time `json:"receive_expires,omitempty"`
@@ -116,9 +156,19 @@ type Guard struct {
 	stateMu      sync.Mutex
 	state        State
 	reservations map[uint64]*reservation
+	// spendRevokeOwed: sending has been turned off since the spend root
+	// key was last deleted at LND, so it must be deleted before anything
+	// else is baked under it. Not persisted: a restart deletes both keys.
+	spendRevokeOwed bool
 
 	liqMu sync.Mutex
 	liq   *Liquidity
+
+	// keysRotated: the root keys of an earlier run have been deleted, so
+	// this process may bake. Touched only by ensure (one goroutine). The
+	// other half of the bookkeeping, state.go's spendRevokeOwed, is set
+	// from other goroutines and lives under stateMu.
+	keysRotated bool
 }
 
 // New validates the configuration and returns a Guard ready to Run.
@@ -134,6 +184,8 @@ func New(cfg Config) (*Guard, error) {
 	g := &Guard{cfg: cfg, log: cfg.Log, kick: make(chan struct{}, 1), reservations: map[uint64]*reservation{}}
 	g.status.ReceiveMethods = ReceiveMethods
 	g.status.SpendMethods = SpendMethods
+	g.status.ReceiveRootKeyID = strconv.FormatUint(ReceiveRootKeyID, 10)
+	g.status.SpendRootKeyID = strconv.FormatUint(SpendRootKeyID, 10)
 	if err := g.loadState(); err != nil {
 		return nil, err
 	}
@@ -285,34 +337,56 @@ func (g *Guard) ensure(ctx context.Context) {
 	if info, err := cli.GetInfo(ctx); err == nil {
 		g.update(func(s *Status) { s.NodePubkey = info.IdentityPubkey })
 	} else if lnd.IsPermissionDenied(err) {
-		// The node stopped accepting admin.macaroon: a rotation. With a file
-		// path the next read picks the new file up; with a preloaded
-		// macaroon only a restart can, so exit and let the runtime do it.
-		g.fail(fmt.Errorf("admin macaroon rejected (rotated?): %w", err))
-		if g.cfg.AdminMacaroonHex != "" {
-			g.log.Error("guard: admin macaroon rejected and held in memory; exiting so the runtime restarts the guard to reload it")
-			g.exit(3)
-		}
+		g.adminRejected(ctx, err)
 		g.retrySoon()
 		return
 	}
 
+	// Revocation comes before anything is baked, and before anything that
+	// can fail for another reason: the keys of an earlier run first, then
+	// the spend key if sending has been turned off since.
+	if !g.rotateRootKeys(ctx, cli) {
+		g.retrySoon()
+		return
+	}
+	spendKeyClean := g.revokeSpendKeyIfOwed(ctx, cli)
+
 	st := g.snapshot()
-	if st.ReceiveExpires.IsZero() || time.Until(st.ReceiveExpires) <= RenewBefore || !fileExists(g.receivePath()) {
+	if st.ReceiveExpires.IsZero() || time.Until(st.ReceiveExpires) <= RenewBefore || !fileExists(g.receivePath()) || g.receiveRefused(ctx) {
 		if err := g.bakeReceive(ctx, cli); err != nil {
 			g.fail(fmt.Errorf("bake receive credential: %w", err))
 			g.retrySoon()
 			return
 		}
 	}
-	g.ensureSpend(ctx, cli, st)
+	if !spendKeyClean {
+		// Sending was turned off and the spend key is still there. Nothing
+		// is baked under it until it has been deleted, even if sending has
+		// been turned on again since.
+		g.retrySoon()
+		return
+	}
+	if g.ensureSpend(ctx, cli, st) {
+		// A pass that got this far found nothing wrong, so whatever an
+		// earlier pass reported is over. Without this a failure that
+		// cleared by itself (LND restarting, one refused deletion) stayed
+		// on the dashboard until the next receive credential was baked,
+		// which can be most of a day.
+		g.mu.Lock()
+		stale := g.status.LastError != ""
+		g.mu.Unlock()
+		if stale {
+			g.update(func(s *Status) { s.LastError = "" })
+		}
+	}
 }
 
 // ensureSpend bakes or drops the spend credential according to the latch.
 // It exists only while sending is on AND the middleware is registered: a
 // credential whose caveat nobody serves is dead on arrival, but baking it
 // anyway would make "sending on, middleware down" look like a bake failure.
-func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) {
+// It reports whether the pass ended without a failure.
+func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) bool {
 	g.stateMu.Lock()
 	enabled, nonce := g.state.SendingEnabled, g.state.Nonce
 	g.stateMu.Unlock()
@@ -320,11 +394,11 @@ func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) {
 		if fileExists(g.spendPath()) {
 			g.dropSpendCredential()
 		}
-		return
+		return true
 	}
 	if !st.MiddlewareRegistered {
 		g.log.Info("guard: sending is enabled but the middleware is not registered yet; spend credential waits")
-		return
+		return true
 	}
 	fresh := !st.SpendExpires.IsZero() && time.Until(st.SpendExpires) > RenewBefore && fileExists(g.spendPath())
 	sameNonce := false
@@ -333,13 +407,138 @@ func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) {
 			sameNonce = true
 		}
 	}
-	if fresh && sameNonce {
-		return
+	if fresh && sameNonce && !g.spendRefused(ctx) {
+		return true
 	}
 	if err := g.bakeSpend(ctx, cli, nonce); err != nil {
 		g.fail(fmt.Errorf("bake spend credential: %w", err))
 		g.retrySoon()
+		return false
 	}
+	return true
+}
+
+// adminRejected is what the guard does when LND refuses admin.macaroon: the
+// node rotated its root keys (its Revoke Macaroons action). With a file path
+// the next read picks the new file up. With the macaroon held in memory,
+// which is how the package runs it, only a restart can, so the guard exits
+// and the runtime starts it again as root to read the new file.
+//
+// It is called from the two places that use the admin macaroon: the renewal
+// pass, and the middleware registration. The second matters because it is
+// the one that notices at once: LND restarts when it rotates, the middleware
+// stream breaks, and the guard is refused when it registers again a few
+// seconds later. The renewal pass alone would have found out at its next
+// hourly tick, and until then nothing in the service could reach LND (found
+// on a node, 2026-11-28).
+func (g *Guard) adminRejected(ctx context.Context, err error) {
+	g.fail(fmt.Errorf("admin macaroon rejected (rotated?): %w", err))
+	if g.cfg.AdminMacaroonHex == "" {
+		return
+	}
+	g.log.Error("guard: admin macaroon rejected and held in memory; exiting so the runtime restarts the guard to reload it", "in", ExitPause.String())
+	// LND writes the new macaroon out for its dependents a moment after it
+	// starts refusing the old one. Leaving at once would only read the old
+	// file again.
+	sleep(ctx, ExitPause)
+	if ctx.Err() == nil {
+		g.exit(3)
+	}
+}
+
+// receiveRefused reports whether LND refuses the receive credential on disk.
+// Nothing but LND can say: the file is there and far from expiry, and its
+// root key may still have been deleted with lncli, or regenerated along with
+// every other. Any other failure (LND restarting, a timeout) is not a
+// refusal and leaves the credential alone.
+func (g *Guard) receiveRefused(ctx context.Context) bool {
+	probe, err := lnd.New(g.cfg.LNDRestURL, g.cfg.LNDCAFile, g.receivePath())
+	if err != nil {
+		return false
+	}
+	if _, err := probe.GetInfo(ctx); lnd.IsPermissionDenied(err) {
+		g.log.Warn("guard: LND refuses the receive credential; baking another", "err", err)
+		return true
+	}
+	return false
+}
+
+// spendRefused is the same question for the spend credential, asked with the
+// one harmless call it allows: looking up a payment that does not exist. It
+// is only asked while the middleware is registered, since without it LND
+// refuses the credential for that reason alone.
+func (g *Guard) spendRefused(ctx context.Context) bool {
+	probe, err := lnd.New(g.cfg.LNDRestURL, g.cfg.LNDCAFile, g.spendPath())
+	if err != nil {
+		return false
+	}
+	// No answer in time is not a refusal: the credential is left alone.
+	ctx, cancel := context.WithTimeout(ctx, credentialProbeTimeout)
+	defer cancel()
+	if _, err := probe.TrackPayment(ctx, strings.Repeat("00", 32)); lnd.IsPermissionDenied(err) && !strings.Contains(err.Error(), "guard:") {
+		g.log.Warn("guard: LND refuses the spend credential; baking another", "err", err)
+		return true
+	}
+	return false
+}
+
+// rotateRootKeys deletes both root keys, once per run of the guard, so that
+// every credential baked by an earlier run is dead before this one bakes its
+// own. Nothing is baked until it has succeeded: baking first would put the
+// new credentials under the old keys, and the old credentials would go on
+// working beside them. It reports whether the guard may go on.
+func (g *Guard) rotateRootKeys(ctx context.Context, cli *lnd.Client) bool {
+	if g.keysRotated {
+		return true
+	}
+	for _, k := range []struct {
+		name string
+		id   uint64
+	}{{"receive", ReceiveRootKeyID}, {"spend", SpendRootKeyID}} {
+		existed, err := cli.DeleteMacaroonID(ctx, k.id)
+		if err != nil {
+			g.fail(fmt.Errorf("revoke the earlier %s credentials (delete LND root key %d): %w", k.name, k.id, err))
+			return false
+		}
+		g.log.Info("guard: starting clean, LND root key for "+k.name+" credentials deleted", "root_key_id", k.id, "existed", existed)
+	}
+	g.stateMu.Lock()
+	g.spendRevokeOwed = false // just done
+	g.stateMu.Unlock()
+	g.keysRotated = true
+	return true
+}
+
+// revokeSpendKeyIfOwed deletes the spend root key if sending has been turned
+// off since the key was last deleted. The latch already refuses every spend
+// at the middleware, and the credential file is already gone; this makes LND
+// itself refuse any copy of the credential, and it is the part that holds if
+// the middleware ever does not. It reports whether the key is clean: false
+// means the deletion is still owed and nothing may be baked under the key.
+func (g *Guard) revokeSpendKeyIfOwed(ctx context.Context, cli *lnd.Client) bool {
+	// Taken before the call, not cleared after it: if sending is turned
+	// off again while LND is answering, that one is owed separately.
+	g.stateMu.Lock()
+	owed := g.spendRevokeOwed
+	g.spendRevokeOwed = false
+	g.stateMu.Unlock()
+	if !owed {
+		return true
+	}
+	existed, err := cli.DeleteMacaroonID(ctx, SpendRootKeyID)
+	if err != nil {
+		g.stateMu.Lock()
+		g.spendRevokeOwed = true
+		g.stateMu.Unlock()
+		g.fail(fmt.Errorf("revoke the spend credential (delete LND root key %d): %w", SpendRootKeyID, err))
+		return false
+	}
+	// Whatever is on disk was baked under the key that is gone. If sending
+	// has been turned on again in the meantime, this is what makes the
+	// guard bake a new one rather than keep a file LND no longer accepts.
+	g.dropSpendCredential()
+	g.log.Info("guard: sending was turned off; spend root key deleted", "root_key_id", SpendRootKeyID, "existed", existed)
+	return true
 }
 
 func (g *Guard) retrySoon() {
@@ -364,7 +563,7 @@ func (g *Guard) baseCaveats(expires time.Time) []string {
 }
 
 func (g *Guard) bakeReceive(ctx context.Context, cli *lnd.Client) error {
-	baked, err := cli.BakeMacaroon(ctx, lnd.URIPermissions(ReceiveMethods...))
+	baked, err := cli.BakeMacaroon(ctx, ReceiveRootKeyID, lnd.URIPermissions(ReceiveMethods...))
 	if err != nil {
 		return err
 	}
@@ -402,7 +601,7 @@ func (g *Guard) bakeSpend(ctx context.Context, cli *lnd.Client, nonce string) er
 	if nonce == "" {
 		return errors.New("no sending nonce; authorize sending first")
 	}
-	baked, err := cli.BakeMacaroon(ctx, lnd.URIPermissions(SpendMethods...))
+	baked, err := cli.BakeMacaroon(ctx, SpendRootKeyID, lnd.URIPermissions(SpendMethods...))
 	if err != nil {
 		return err
 	}
@@ -438,10 +637,18 @@ func (g *Guard) adminMacaroon() (string, error) {
 // which reads admin.macaroon before dropping privileges.
 func ReadMacaroonHex(path string) (string, error) { return readMacaroonHex(path) }
 
-// exit is os.Exit, replaceable in tests.
-var exitFunc = os.Exit
+// ExitPause is how long the guard waits between deciding to exit over a
+// rejected admin macaroon and exiting. A var so tests need not wait.
+var ExitPause = 5 * time.Second
 
-func (g *Guard) exit(code int) { exitFunc(code) }
+// exit leaves the process, or tells the test that it would have.
+func (g *Guard) exit(code int) {
+	if g.cfg.Exit != nil {
+		g.cfg.Exit(code)
+		return
+	}
+	os.Exit(code)
+}
 
 func readMacaroonHex(path string) (string, error) {
 	raw, err := os.ReadFile(path)

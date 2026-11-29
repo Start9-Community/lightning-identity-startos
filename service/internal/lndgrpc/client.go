@@ -15,8 +15,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
-	lnrpc "github.com/lundog/lightning-identity-startos/service/internal/lndrpc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lndrpc/routerrpc"
+	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc"
 )
 
 // macaroonCreds sends the macaroon as per-RPC metadata, as lncli does.

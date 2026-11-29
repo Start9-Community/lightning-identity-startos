@@ -21,12 +21,12 @@ import (
 
 	"github.com/fiatjaf/khatru"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/identity"
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnurl"
-	"github.com/lundog/lightning-identity-startos/service/internal/site"
-	"github.com/lundog/lightning-identity-startos/service/internal/zap"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/site"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/zap"
 )
 
 // Options configures the edge server.

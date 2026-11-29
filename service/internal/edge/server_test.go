@@ -14,10 +14,10 @@ import (
 
 	"github.com/nbd-wtf/go-nostr"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/identity"
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnurl"
-	"github.com/lundog/lightning-identity-startos/service/internal/zap"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/zap"
 )
 
 func testServer(t *testing.T) (*Server, *identity.Doc, chan ipc.Request) {

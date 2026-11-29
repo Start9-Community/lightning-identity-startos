@@ -12,10 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/admin"
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/admin"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 )
 
 func main() {

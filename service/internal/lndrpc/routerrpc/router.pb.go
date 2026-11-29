@@ -7,7 +7,7 @@
 package routerrpc
 
 import (
-	lndrpc "github.com/lundog/lightning-identity-startos/service/internal/lndrpc"
+	lndrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -3924,8 +3924,8 @@ const file_routerrpc_router_proto_rawDesc = "" +
 	"\x14XAddLocalChanAliases\x12\x1c.routerrpc.AddAliasesRequest\x1a\x1d.routerrpc.AddAliasesResponse\x12\\\n" +
 	"\x17XDeleteLocalChanAliases\x12\x1f.routerrpc.DeleteAliasesRequest\x1a .routerrpc.DeleteAliasesResponse\x12\\\n" +
 	"\x17XFindBaseLocalChanAlias\x12\x1f.routerrpc.FindBaseAliasRequest\x1a .routerrpc.FindBaseAliasResponse\x12p\n" +
-	"\x17DeleteForwardingHistory\x12).routerrpc.DeleteForwardingHistoryRequest\x1a*.routerrpc.DeleteForwardingHistoryResponseB\xb0\x01\n" +
-	"\rcom.routerrpcB\vRouterProtoP\x01ZNgithub.com/lundog/lightning-identity-startos/service/internal/lndrpc/routerrpc\xa2\x02\x03RXX\xaa\x02\tRouterrpc\xca\x02\tRouterrpc\xe2\x02\x15Routerrpc\\GPBMetadata\xea\x02\tRouterrpcb\x06proto3"
+	"\x17DeleteForwardingHistory\x12).routerrpc.DeleteForwardingHistoryRequest\x1a*.routerrpc.DeleteForwardingHistoryResponseB\xba\x01\n" +
+	"\rcom.routerrpcB\vRouterProtoP\x01ZXgithub.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc\xa2\x02\x03RXX\xaa\x02\tRouterrpc\xca\x02\tRouterrpc\xe2\x02\x15Routerrpc\\GPBMetadata\xea\x02\tRouterrpcb\x06proto3"
 
 var (
 	file_routerrpc_router_proto_rawDescOnce sync.Once

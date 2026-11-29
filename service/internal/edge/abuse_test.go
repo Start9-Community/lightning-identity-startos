@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 )
 
 // get makes one request as the OS proxy delivers it: the client's address

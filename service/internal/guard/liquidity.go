@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 )
 
 // Liquidity: what the node's channels can carry right now.

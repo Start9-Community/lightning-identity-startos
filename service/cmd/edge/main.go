@@ -13,11 +13,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/edge"
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/identity"
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/relay"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/edge"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/relay"
 )
 
 func main() {

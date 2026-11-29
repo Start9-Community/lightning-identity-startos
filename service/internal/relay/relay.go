@@ -14,7 +14,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip11"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 )
 
 // Kinds the relay accepts, and nothing else.
@@ -56,7 +56,7 @@ func New(o Options) *khatru.Relay {
 	rl.Info.Name = o.Name
 	rl.Info.Description = o.Description
 	rl.Info.Contact = o.Contact
-	rl.Info.Software = "https://github.com/lundog/lightning-identity-startos"
+	rl.Info.Software = "https://github.com/Start9-Community/lightning-identity-startos"
 	rl.Info.SupportedNIPs = []any{1, 11, 40, 47, 57}
 	rl.Info.Limitation = &nip11.RelayLimitationDocument{
 		MaxMessageLength: MaxFrameBytes,

@@ -241,12 +241,20 @@ type Permission struct {
 // BakeMacaroon calls POST /v1/macaroon and returns the macaroon as hex.
 // Caveats are not part of the request; they are added client-side by the
 // macaroon package so that every credential carries the same policy.
-func (c *Client) BakeMacaroon(ctx context.Context, perms []Permission) (string, error) {
+//
+// rootKeyID names the root key the macaroon is signed with; LND creates the
+// key the first time an id is used. Every macaroon LND hands out by itself
+// (admin, invoice, readonly) is under key 0, which cannot be deleted without
+// regenerating them all. A macaroon under any other key can be revoked on
+// its own, with DeleteMacaroonID.
+func (c *Client) BakeMacaroon(ctx context.Context, rootKeyID uint64, perms []Permission) (string, error) {
 	body := struct {
-		Permissions              []Permission `json:"permissions"`
-		RootKeyID                Int64        `json:"root_key_id"`
-		AllowExternalPermissions bool         `json:"allow_external_permissions"`
-	}{Permissions: perms}
+		Permissions []Permission `json:"permissions"`
+		// A uint64 travels as a string in proto3 JSON, and has to here: a
+		// number this size does not survive a parser that reads doubles.
+		RootKeyID                string `json:"root_key_id"`
+		AllowExternalPermissions bool   `json:"allow_external_permissions"`
+	}{Permissions: perms, RootKeyID: strconv.FormatUint(rootKeyID, 10)}
 	var out struct {
 		Macaroon string `json:"macaroon"`
 	}
@@ -254,6 +262,20 @@ func (c *Client) BakeMacaroon(ctx context.Context, perms []Permission) (string, 
 		return "", err
 	}
 	return out.Macaroon, nil
+}
+
+// DeleteMacaroonID calls DELETE /v1/macaroon/{root_key_id}: LND forgets the
+// root key, and with it every macaroon ever baked under it stops verifying.
+// It reports whether there was a key to delete; asking for one that does not
+// exist is not an error. LND refuses to delete key 0.
+func (c *Client) DeleteMacaroonID(ctx context.Context, rootKeyID uint64) (bool, error) {
+	var out struct {
+		Deleted bool `json:"deleted"`
+	}
+	if err := c.do(ctx, "DELETE", "/v1/macaroon/"+strconv.FormatUint(rootKeyID, 10), nil, &out, 20*time.Second); err != nil {
+		return false, err
+	}
+	return out.Deleted, nil
 }
 
 // URIPermissions builds a URI-scoped permission list from method names.
@@ -422,20 +444,7 @@ func (c *Client) SendPaymentV2(ctx context.Context, req SendPaymentRequest) (*Pa
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		e := &Error{Status: res.StatusCode}
-		// A streaming endpoint wraps its error as {"error": {...}}.
-		var env struct {
-			Error *Error `json:"error"`
-		}
-		if json.Unmarshal(raw, &env) == nil && env.Error != nil {
-			e.Code, e.Message = env.Error.Code, env.Error.Message
-		} else {
-			_ = json.Unmarshal(raw, e)
-		}
-		if e.Message == "" {
-			e.Message = strings.TrimSpace(string(raw))
-		}
-		return nil, e
+		return nil, c.refused(errorFrom(res.StatusCode, raw))
 	}
 	sc := bufio.NewScanner(res.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)

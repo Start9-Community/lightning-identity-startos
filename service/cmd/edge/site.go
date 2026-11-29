@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/site"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/site"
 )
 
 // siteCommand is `edge site install|remove`: the one-off that the Upload

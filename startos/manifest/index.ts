@@ -10,7 +10,8 @@ export const manifest = setupManifest({
   packageRepo: 'https://github.com/Start9-Community/lightning-identity-startos',
   upstreamRepo:
     'https://github.com/Start9-Community/lightning-identity-startos',
-  marketingUrl: 'https://github.com/lundog/lightning-identity-startos',
+  marketingUrl:
+    'https://github.com/Start9-Community/lightning-identity-startos',
   donationUrl: null,
   description: { short, long },
   // `main` holds every subcontainer's slice (see main.ts for the subpaths);

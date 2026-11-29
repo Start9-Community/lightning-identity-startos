@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -9,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
-	"github.com/lundog/lightning-identity-startos/service/internal/pw"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/pw"
 )
 
 // The templates are parsed at construction but executed only per request, so
@@ -95,6 +96,36 @@ func TestPagesRender(t *testing.T) {
 	for _, want := range []string{"Public endpoints", "LND node", "Guard", "wss://pay.example/relay", `<a href="/">← Dashboard</a>`} {
 		if !strings.Contains(sys, want) {
 			t.Errorf("system page lacks %q", want)
+		}
+	}
+	// No guard runs in this test, so the page above shows "not answering"
+	// where the credentials go. That part is rendered here from a status as
+	// the guard sends it: each credential names the LND root key it is
+	// under, and says what deleting that key does.
+	credentials := func(status string) string {
+		t.Helper()
+		var guard map[string]any
+		if err := json.Unmarshal([]byte(status), &guard); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		srv.render(rr, "system.html", map[string]any{"OnSystem": true, "Sys": newSystemView(guard), "NodeErr": "not asked", "Config": svc.Config()})
+		if rr.Code != 200 {
+			t.Fatalf("system page with a guard status: %d %s", rr.Code, rr.Body.String())
+		}
+		return rr.Body.String()
+	}
+	const keys = `"receive_root_key_id":"5507420089548628854","spend_root_key_id":"5507420089566129764","receive_expires":"2031-01-02T03:04:05Z"`
+	on := credentials(`{` + keys + `,"sending_enabled":true,"middleware_registered":true,"spend_expires":"2031-01-02T03:04:05Z"}`)
+	for _, want := range []string{"5507420089548628854", "5507420089566129764", "replaced each time the service starts", "deleted when sending is turned off"} {
+		if !strings.Contains(on, want) {
+			t.Errorf("system page, sending on, lacks %q", want)
+		}
+	}
+	off := credentials(`{` + keys + `,"sending_enabled":false}`)
+	for _, want := range []string{"5507420089548628854", "5507420089566129764", "no credential that can pay exists", "the guard deletes when sending is turned off"} {
+		if !strings.Contains(off, want) {
+			t.Errorf("system page, sending off, lacks %q", want)
 		}
 	}
 	if newIdentity := page("/identities/new"); !strings.Contains(newIdentity, `<a href="/">← Dashboard</a>`) {

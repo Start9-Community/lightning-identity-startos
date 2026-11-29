@@ -27,8 +27,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	mac "gopkg.in/macaroon.v2"
 
-	lnrpc "github.com/lundog/lightning-identity-startos/service/internal/lndrpc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lndrpc/routerrpc"
+	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc"
 )
 
 // fakeGRPC is the gRPC face of the fake LND: GetInfo, BakeMacaroon,
@@ -48,6 +48,7 @@ type fakeGRPC struct {
 	nextReq  uint64
 	pending  map[uint64]chan *lnrpc.InterceptFeedback
 	payments map[string]*fakePayment
+	drop     chan struct{} // closed to end the middleware stream, then replaced
 }
 
 type fakePayment struct {
@@ -124,11 +125,11 @@ func (g *fakeGRPC) trackPaymentREST(w http.ResponseWriter, r *http.Request) {
 		g.mu.Unlock()
 		fb, err := g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: g.customCondition(m), InterceptType: &lnrpc.RPCMiddlewareRequest_StreamAuth{StreamAuth: &lnrpc.StreamAuth{MethodFullUri: "/routerrpc.Router/TrackPaymentV2"}}})
 		if err != nil {
-			http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+			refuse(w, r, err.Error())
 			return
 		}
 		if fb.GetError() != "" {
-			http.Error(w, `{"code":7,"message":"`+fb.GetError()+`"}`, 403)
+			refuse(w, r, fb.GetError())
 			return
 		}
 	}
@@ -161,7 +162,7 @@ func (g *fakeGRPC) trackPaymentREST(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeLND) startGRPC(t *testing.T, leaf tls.Certificate) *fakeGRPC {
 	t.Helper()
-	g := &fakeGRPC{lnd: f, pending: map[uint64]chan *lnrpc.InterceptFeedback{}, payments: map[string]*fakePayment{}}
+	g := &fakeGRPC{lnd: f, pending: map[uint64]chan *lnrpc.InterceptFeedback{}, payments: map[string]*fakePayment{}, drop: make(chan struct{})}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -189,10 +190,10 @@ func (g *fakeGRPC) authGRPC(ctx context.Context) error {
 	md, _ := metadata.FromIncomingContext(ctx)
 	vals := md.Get("macaroon")
 	if len(vals) == 0 {
-		return status.Error(codes.Unauthenticated, "expected 1 macaroon, got 0")
+		return status.Error(codes.Unknown, "expected 1 macaroon, got 0")
 	}
 	if _, err := g.lnd.checkMacaroon(vals[0]); err != nil {
-		return status.Error(codes.Unauthenticated, err.Error())
+		return status.Error(codes.Unknown, err.Error())
 	}
 	return nil
 }
@@ -208,8 +209,7 @@ func (g *fakeGRPC) BakeMacaroon(ctx context.Context, req *lnrpc.BakeMacaroonRequ
 	if err := g.authGRPC(ctx); err != nil {
 		return nil, err
 	}
-	m, _ := mac.New(g.lnd.rootKey, []byte("baked"), "lnd", mac.V2)
-	raw, _ := m.MarshalBinary()
+	raw, _ := g.lnd.bake(strconv.FormatUint(req.GetRootKeyId(), 10)).MarshalBinary()
 	return &lnrpc.BakeMacaroonResponse{Macaroon: hex.EncodeToString(raw)}, nil
 }
 
@@ -249,19 +249,55 @@ func (g *fakeGRPC) RegisterRPCMiddleware(stream lnrpc.Lightning_RegisterRPCMiddl
 		}
 		g.mu.Unlock()
 	}()
-	for {
-		res, err := stream.Recv()
-		if err != nil {
-			return err
+	// Recv blocks, so it runs on its own goroutine and this one can end
+	// the stream when the test says LND went away.
+	type msg struct {
+		res *lnrpc.RPCMiddlewareResponse
+		err error
+	}
+	in := make(chan msg)
+	go func() {
+		for {
+			res, err := stream.Recv()
+			select {
+			case in <- msg{res, err}:
+			case <-stream.Context().Done():
+				return
+			}
+			if err != nil {
+				return
+			}
 		}
-		g.mu.Lock()
-		ch := g.pending[res.GetRefMsgId()]
-		delete(g.pending, res.GetRefMsgId())
-		g.mu.Unlock()
-		if ch != nil {
-			ch <- res.GetFeedback()
+	}()
+	g.mu.Lock()
+	drop := g.drop
+	g.mu.Unlock()
+	for {
+		select {
+		case <-drop:
+			return status.Error(codes.Unavailable, "error reading from server: EOF")
+		case m := <-in:
+			if m.err != nil {
+				return m.err
+			}
+			g.mu.Lock()
+			ch := g.pending[m.res.GetRefMsgId()]
+			delete(g.pending, m.res.GetRefMsgId())
+			g.mu.Unlock()
+			if ch != nil {
+				ch <- m.res.GetFeedback()
+			}
 		}
 	}
+}
+
+// dropMiddleware ends the registered middleware stream, as an LND restart
+// does. The guard will register again.
+func (g *fakeGRPC) dropMiddleware() {
+	g.mu.Lock()
+	close(g.drop)
+	g.drop = make(chan struct{})
+	g.mu.Unlock()
 }
 
 // intercept sends one intercept message to the middleware and waits for its
@@ -351,22 +387,22 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		cond := g.customCondition(m)
 		fb, err := g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_StreamAuth{StreamAuth: &lnrpc.StreamAuth{MethodFullUri: method}}})
 		if err != nil {
-			http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+			refuse(w, r, err.Error())
 			return
 		}
 		if fb.GetError() != "" {
-			http.Error(w, `{"code":7,"message":"`+fb.GetError()+`"}`, 403)
+			refuse(w, r, fb.GetError())
 			return
 		}
 		reqAmt, _ := strconv.ParseInt(body.AmtMsat, 10, 64) // the request as the caller sent it
 		spr, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: body.PaymentRequest, AmtMsat: reqAmt, FeeLimitMsat: feeLimit})
 		fb, err = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_Request{Request: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "routerrpc.SendPaymentRequest", Serialized: spr}}})
 		if err != nil {
-			http.Error(w, `{"code":16,"message":"`+err.Error()+`"}`, 401)
+			refuse(w, r, err.Error())
 			return
 		}
 		if fb.GetError() != "" {
-			http.Error(w, `{"code":7,"message":"`+fb.GetError()+`"}`, 403)
+			refuse(w, r, fb.GetError())
 			return
 		}
 	}

@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnurl"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
-	"github.com/lundog/lightning-identity-startos/service/internal/zap"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/zap"
 )
 
 // Caps on what any single identity may have outstanding, so an attacker who

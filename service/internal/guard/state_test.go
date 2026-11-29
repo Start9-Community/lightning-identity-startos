@@ -2,6 +2,7 @@ package guard
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -46,5 +47,43 @@ func TestReservationsSurviveRestart(t *testing.T) {
 	}
 	if got := g2.spentLocked(time.Now()); got != 55_000 {
 		t.Fatalf("spent after expiry = %d, want 55000", got)
+	}
+}
+
+// The middleware's own check of a spend credential: the latch, then the
+// nonce of the current authorization. Since the spend root key is deleted
+// whenever sending is turned off, LND refuses a credential from an earlier
+// period before the guard is asked; this check is what remains if that
+// deletion has not happened yet, so it is tested here on its own.
+func TestAuthorizedChecksLatchAndNonce(t *testing.T) {
+	dir := t.TempDir()
+	g, err := New(Config{CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(dir, "g.sock")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.state.SendingEnabled, g.state.Nonce = true, "current"
+	for cond, want := range map[string]string{
+		"current": "",
+		"earlier": "current sending authorization",
+		"":        "current sending authorization",
+	} {
+		err := g.authorized(cond)
+		if (want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), want)) {
+			t.Errorf("nonce %q: %v, want %q", cond, err, want)
+		}
+	}
+	g.state.SendingEnabled = false
+	if err := g.authorized("current"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Errorf("latch off: %v, want a refusal that says sending is disabled", err)
+	}
+	// Turning sending off, by either path, leaves a deletion owed.
+	if g.spendRevokeOwed {
+		t.Fatal("a deletion is owed before anything was turned off")
+	}
+	if err := g.DisableSending(); err != nil {
+		t.Fatal(err)
+	}
+	if !g.spendRevokeOwed {
+		t.Fatal("DisableSending left no deletion owed")
 	}
 }

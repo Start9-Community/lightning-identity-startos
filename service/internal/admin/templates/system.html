@@ -31,6 +31,7 @@
 <tr><th>Status</th><td>{{if .Receive.Baked}}<span class="ok">baked</span>, expires {{.Receive.Expires}} <span class="mut">(renewed hourly)</span>{{else}}<span class="bad">not baked yet</span>{{end}}</td></tr>
 {{if .Receive.Methods}}<tr><th>Allows</th><td class="mono">{{range .Receive.Methods}}{{.}}<br>{{end}}</td></tr>{{end}}
 {{if .Receive.Caveats}}<tr><th>Caveats</th><td class="mono">{{range .Receive.Caveats}}{{.}}<br>{{end}}</td></tr>{{end}}
+{{if .Receive.RootKey}}<tr><th>LND root key</th><td><span class="mono">{{.Receive.RootKey}}</span> <span class="mut">(used for nothing else; replaced each time the service starts, which ends every earlier receive credential)</span></td></tr>{{end}}
 </table>
 <h3>Spend credential</h3>
 {{if .SendingEnabled}}<table class="kv">
@@ -38,7 +39,8 @@
 <tr><th>Caps check</th><td>{{if .Middleware}}<span class="ok">registered with LND</span> <span class="mut">(LND passes every payment made with this credential through the guard before it executes)</span>{{else}}<span class="bad">not registered — LND refuses payments until it is</span>{{end}}</td></tr>
 {{if .Spend.Methods}}<tr><th>Allows</th><td class="mono">{{range .Spend.Methods}}{{.}}<br>{{end}}</td></tr>{{end}}
 {{if .Spend.Caveats}}<tr><th>Caveats</th><td class="mono">{{range .Spend.Caveats}}{{.}}<br>{{end}}</td></tr>{{end}}
-</table>{{else}}<p class="mut">None. Sending is off, so no credential that can pay exists.</p>{{end}}
+{{if .Spend.RootKey}}<tr><th>LND root key</th><td><span class="mono">{{.Spend.RootKey}}</span> <span class="mut">(used for nothing else; deleted when sending is turned off, so LND itself then refuses any copy of this credential)</span></td></tr>{{end}}
+</table>{{else}}<p class="mut">None. Sending is off, so no credential that can pay exists.{{if .Spend.RootKey}} Spend credentials are baked under LND root key <span class="mono">{{.Spend.RootKey}}</span>, which the guard deletes when sending is turned off: LND itself refuses any copy of an earlier one.{{end}}</p>{{end}}
 {{end}}{{end}}
 </div>
 {{template "foot" .}}
