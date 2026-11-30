@@ -1,9 +1,8 @@
 import { actions } from '../actions'
 import { restoreInit } from '../backups'
 import { dependencies } from '../dependencies'
-import { i18n } from '../i18n'
 import { setInterfaces } from '../interfaces'
-import { primaryUrl } from '../primaryUrl'
+import { manifest } from '../manifest'
 import { sdk } from '../sdk'
 import { versionGraph } from '../versions'
 import { watchPassword } from './watchPassword'
@@ -15,15 +14,14 @@ export const init = sdk.setupInit(
   actions,
   dependencies,
   watchPassword,
-  // Nothing works without a domain — no address resolves, no connection
-  // string can be made — so this is Required (gates starting), stays raised
-  // until a domain is chosen, and comes back if the chosen domain
-  // disappears. A domain can be added to the Public interface while the
-  // service is stopped.
-  primaryUrl.setupTask('critical', {
-    reason: i18n(
-      'Choose the public domain your Lightning Addresses and NIP-05 names live on.',
-    ),
+  // There used to be a Set Primary Domain action with a Required task. No
+  // domain is primary any more (domains.ts), so an installation that still
+  // has that task open is rid of it here; a task for an action that no
+  // longer exists could never be completed.
+  sdk.setupOnInit(async (effects) => {
+    await effects.action.clearTasks({
+      only: [`${manifest.id}:set-primary-domain`],
+    })
   }),
 )
 

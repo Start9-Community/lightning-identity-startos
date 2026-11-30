@@ -8,8 +8,13 @@ import "time"
 
 // Identity is one Lightning Address / NIP-05 name / NWC wallet service.
 type Identity struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`         // local part, lowercase
+	ID   string `json:"id"`
+	Name string `json:"name"` // local part, lowercase
+	// Domain is the one domain this identity is on: its address is
+	// Name@Domain, and a name is unique within its domain, not across the
+	// service. Empty only in a database from before identities had domains,
+	// until AssignDomain has run.
+	Domain      string `json:"domain,omitempty"`
 	DisplayName string `json:"display_name"` // free text shown in LNURL metadata
 	Disabled    bool   `json:"disabled"`
 
@@ -39,6 +44,15 @@ type Identity struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Address is the identity's Lightning Address and NIP-05 name. An identity
+// that has no domain yet has no address, and is shown by its name.
+func (i *Identity) Address() string {
+	if i.Domain == "" {
+		return i.Name
+	}
+	return i.Name + "@" + i.Domain
 }
 
 // Connection is one NWC pairing of an identity. Connections are revoked, never
@@ -97,8 +111,13 @@ const (
 
 // Invoice is one receivable this service created, keyed by payment hash.
 type Invoice struct {
-	PaymentHash     string    `json:"payment_hash"`
-	IdentityID      string    `json:"identity_id"`
+	PaymentHash string `json:"payment_hash"`
+	IdentityID  string `json:"identity_id"`
+	// Address is the identity's address (name@domain) when the invoice was
+	// issued, which is the address its LUD-21 verify URL names. It is
+	// recorded because the identity's own address can change afterwards.
+	// Startup records legacy invoices' addresses before identities can move.
+	Address         string    `json:"address,omitempty"`
 	ConnectionID    string    `json:"connection_id,omitempty"`
 	Source          string    `json:"source"`
 	AmountMsat      int64     `json:"amount_msat"`

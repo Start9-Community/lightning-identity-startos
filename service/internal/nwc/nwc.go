@@ -357,7 +357,7 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 	}
 	conn, err := s.core.Store().GetConnectionByClient(ev.PubKey)
 	if err != nil || conn.IdentityID != id.ID {
-		s.log.Warn("nwc: request from unpaired client", "id", ev.ID, "pubkey", ev.PubKey, "identity", id.Name)
+		s.log.Warn("nwc: request from unpaired client", "id", ev.ID, "pubkey", ev.PubKey, "identity", id.Address())
 		return
 	}
 	// Run once. `seen` already drops a request delivered twice by the
@@ -372,7 +372,7 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 		return
 	}
 	if !first {
-		s.log.Warn("nwc: request ignored, it has been handled before", "id", ev.ID, "pubkey", ev.PubKey, "identity", id.Name, "relay", relayURL)
+		s.log.Warn("nwc: request ignored, it has been handled before", "id", ev.ID, "pubkey", ev.PubKey, "identity", id.Address(), "relay", relayURL)
 		return
 	}
 	svcSK, err := s.core.NWCSecret(id)
@@ -410,9 +410,9 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 		} else {
 			res.Error = &nwcError{ErrInternal, herr.Error()}
 		}
-		s.log.Info("nwc: request", "method", req.Method, "identity", id.Name, "connection", conn.Label, "client", ev.PubKey, "encryption", scheme, "error", res.Error.Code, "message", res.Error.Message)
+		s.log.Info("nwc: request", "method", req.Method, "identity", id.Address(), "connection", conn.Label, "client", ev.PubKey, "encryption", scheme, "error", res.Error.Code, "message", res.Error.Message)
 	} else {
-		s.log.Info("nwc: request", "method", req.Method, "identity", id.Name, "connection", conn.Label, "client", ev.PubKey, "encryption", scheme, "ok", true)
+		s.log.Info("nwc: request", "method", req.Method, "identity", id.Address(), "connection", conn.Label, "client", ev.PubKey, "encryption", scheme, "ok", true)
 		res.Result = result
 	}
 	used := time.Now().UTC()
@@ -619,7 +619,7 @@ func (s *Service) payInvoice(ctx context.Context, id *store.Identity, conn *stor
 	// What the app attached, without its content: when a wallet shows an
 	// outgoing zap as "to Unknown", this line says whether the app ever
 	// told us who it was for.
-	s.log.Info("nwc: pay_invoice", "identity", id.Name, "connection", conn.Label,
+	s.log.Info("nwc: pay_invoice", "identity", id.Address(), "connection", conn.Label,
 		"app_sent_metadata", len(p.Metadata) > 0 && string(p.Metadata) != "null", "app_sent_description", p.Description != "", "recipient_known", strings.Contains(meta, `"nostr"`))
 	pay, err := s.core.PayInvoice(ctx, id, conn, p.Invoice, p.Amount, meta)
 	if err != nil {
@@ -818,6 +818,7 @@ func (s *Service) makeInvoice(ctx context.Context, id *store.Identity, conn *sto
 	}
 	inv, err := s.core.CreateInvoice(ctx, core.CreateInvoiceParams{
 		Identity:     id.Name,
+		Domain:       id.Domain,
 		AmountMsat:   p.Amount,
 		Description:  p.Description,
 		DescHashHex:  p.DescriptionHash,
@@ -994,7 +995,7 @@ func (s *Service) listTransactions(ctx context.Context, id *store.Identity, raw 
 	}
 	out, full, slim, bare := fitTransactions(out, s.resultBudget(id))
 	if slim+bare > 0 || len(out) < full {
-		s.log.Info("nwc: list_transactions trimmed to fit one event", "identity", id.Name, "matched", full, "sent", len(out), "without_invoice", slim, "without_metadata", bare)
+		s.log.Info("nwc: list_transactions trimmed to fit one event", "identity", id.Address(), "matched", full, "sent", len(out), "without_invoice", slim, "without_metadata", bare)
 	}
 	res := map[string]any{"transactions": out}
 	// total_count (optional in NWC-05) is how many transactions match the
@@ -1023,7 +1024,7 @@ const (
 // resultBudget is the reply size that fits the relay this identity's wallet
 // traffic runs on.
 func (s *Service) resultBudget(id *store.Identity) int {
-	if s.core.NWCRelayFor(id) == s.core.NWCRelayFor(&store.Identity{}) {
+	if s.core.NWCOnOwnRelay(id) {
 		return MaxResultBytes
 	}
 	return MaxResultBytesForeign
@@ -1273,7 +1274,7 @@ func (s *Service) publishInfoAll(ctx context.Context) {
 					continue
 				}
 				if err := s.PublishInfo(ctx, id); err != nil {
-					s.log.Warn("nwc: info event not accepted yet", "identity", id.Name, "err", err, "retry_in", delay)
+					s.log.Warn("nwc: info event not accepted yet", "identity", id.Address(), "err", err, "retry_in", delay)
 					continue
 				}
 				published[id.ID] = true

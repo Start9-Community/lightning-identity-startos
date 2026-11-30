@@ -72,7 +72,7 @@ func newSendingRig(t *testing.T, maxPayMsat, max24hMsat int64) *sendingRig {
 	svc, err := core.New(core.Config{
 		DataDir: filepath.Join(dir, "core"), CredentialsDir: credDir, IdentitiesDir: filepath.Join(dir, "identities"),
 		GuardSocket: filepath.Join(sockDir, "g.sock"), EdgeSocket: filepath.Join(sockDir, "e.sock"), EdgeUIDs: []uint32{me},
-		LNDRestURL: lndFake.srv.URL, LNDCAFile: lndFake.caFile, BaseURL: "https://pay.example", RelayURL: "wss://pay.example/relay",
+		LNDRestURL: lndFake.srv.URL, LNDCAFile: lndFake.caFile, Domains: []string{"https://pay.example"},
 		Log: logger,
 	})
 	if err != nil {
@@ -80,7 +80,7 @@ func newSendingRig(t *testing.T, maxPayMsat, max24hMsat int64) *sendingRig {
 	}
 	t.Cleanup(func() { svc.Close() })
 	n := nwc.New(svc, logger)
-	alice, err := svc.NewIdentity("alice", "Alice", "", false, 1000, 1_000_000_000, 100, nil, "")
+	alice, err := svc.NewIdentity(svc.Domains()[0], "alice", "Alice", "", false, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,12 +453,12 @@ func TestOutgoingZapNamesItsRecipient(t *testing.T) {
 	// 5. A zap to another identity on this node, from an app that sends no
 	// metadata at all: the invoice is ours, so its own record names the
 	// recipient.
-	bob, err := r.svc.NewIdentity("bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
+	bob, err := r.svc.NewIdentity(r.svc.Domains()[0], "bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, raw = zapRequest(recipient, 33_000)
-	inv, err := r.svc.CreateInvoice(r.ctx, core.CreateInvoiceParams{Identity: bob.Name, AmountMsat: 33_000, ZapRequest: raw, Source: store.SourceZap})
+	inv, err := r.svc.CreateInvoice(r.ctx, core.CreateInvoiceParams{Identity: bob.Name, Domain: bob.Domain, AmountMsat: 33_000, ZapRequest: raw, Source: store.SourceZap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,7 +554,7 @@ func TestLookupInvoiceFindsPayments(t *testing.T) {
 	}
 
 	// 4. Nothing leaks across identities, and unknowns are NOT_FOUND.
-	bob, err := r.svc.NewIdentity("bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
+	bob, err := r.svc.NewIdentity(r.svc.Domains()[0], "bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -586,7 +586,7 @@ func TestLookupInvoiceFindsPayments(t *testing.T) {
 
 	// 5. Alice pays bob's invoice (settled inside the node). One payment
 	// hash, two records, two identities: each sees its own side.
-	bobInv, err := r.svc.CreateInvoice(r.ctx, core.CreateInvoiceParams{Identity: bob.Name, AmountMsat: 40_000, Source: store.SourceNWC, ConnectionID: bobConn.ID, Description: "to bob"})
+	bobInv, err := r.svc.CreateInvoice(r.ctx, core.CreateInvoiceParams{Identity: bob.Name, Domain: bob.Domain, AmountMsat: 40_000, Source: store.SourceNWC, ConnectionID: bobConn.ID, Description: "to bob"})
 	if err != nil {
 		t.Fatal(err)
 	}

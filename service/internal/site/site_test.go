@@ -436,7 +436,7 @@ func TestRemove(t *testing.T) {
 		t.Errorf("left behind: %v", left)
 	}
 	if st, err := os.Stat(dest); err != nil || !st.IsDir() {
-		t.Error("the site folder itself must stay: it is a mount point")
+		t.Error("the site folder itself must stay")
 	}
 	if Present(dest) {
 		t.Error("Present is true for an empty folder")

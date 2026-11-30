@@ -15,7 +15,7 @@ import (
 
 var (
 	bIdentities  = []byte("identities")   // id -> Identity
-	bNames       = []byte("names")        // name -> id
+	bNames       = []byte("names")        // address (name@domain) -> id
 	bConnections = []byte("connections")  // id -> Connection
 	bConnByPK    = []byte("conn_by_pk")   // client pubkey -> connection id
 	bInvoices    = []byte("invoices")     // payment hash -> Invoice
@@ -29,7 +29,7 @@ var (
 var ErrNotFound = errors.New("not found")
 
 // ErrNameTaken is returned when an identity name already exists.
-var ErrNameTaken = errors.New("name already in use")
+var ErrNameTaken = errors.New("that name is already in use on this domain")
 
 // Store wraps the bbolt database.
 type Store struct {
@@ -83,19 +83,34 @@ func get(b *bolt.Bucket, key string, v any) error {
 
 // ---- identities ----
 
-// PutIdentity inserts or updates an identity, keeping the name index unique.
+// nameKey is an identity's key in the names bucket: its address. (Before
+// identities had domains the key was the bare name, and it still is for one
+// that has no domain yet; AssignDomain rewrites those.)
+func nameKey(name, domain string) []byte {
+	if domain == "" {
+		return []byte(name)
+	}
+	return []byte(name + "@" + domain)
+}
+
+// PutIdentity inserts or updates an identity, keeping its address unique:
+// the same name may exist on two domains, never twice on one.
 func (s *Store) PutIdentity(id *Identity) error {
 	id.Name = strings.ToLower(strings.TrimSpace(id.Name))
+	id.Domain = strings.ToLower(strings.TrimSpace(id.Domain))
 	return s.db.Update(func(tx *bolt.Tx) error {
 		names := tx.Bucket(bNames)
-		if owner := names.Get([]byte(id.Name)); owner != nil && string(owner) != id.ID {
+		key := nameKey(id.Name, id.Domain)
+		if owner := names.Get(key); owner != nil && string(owner) != id.ID {
 			return ErrNameTaken
 		}
 		var old Identity
-		if err := get(tx.Bucket(bIdentities), id.ID, &old); err == nil && old.Name != id.Name {
-			_ = names.Delete([]byte(old.Name))
+		if err := get(tx.Bucket(bIdentities), id.ID, &old); err == nil {
+			if oldKey := nameKey(old.Name, old.Domain); !bytes.Equal(oldKey, key) {
+				_ = names.Delete(oldKey)
+			}
 		}
-		if err := names.Put([]byte(id.Name), []byte(id.ID)); err != nil {
+		if err := names.Put(key, []byte(id.ID)); err != nil {
 			return err
 		}
 		return put(tx.Bucket(bIdentities), id.ID, id)
@@ -112,12 +127,13 @@ func (s *Store) GetIdentity(id string) (*Identity, error) {
 	return &out, nil
 }
 
-// GetIdentityByName fetches by local-part name.
-func (s *Store) GetIdentityByName(name string) (*Identity, error) {
+// GetIdentityByAddress fetches the identity with this name on this domain.
+func (s *Store) GetIdentityByAddress(name, domain string) (*Identity, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
+	domain = strings.ToLower(strings.TrimSpace(domain))
 	var out Identity
 	err := s.db.View(func(tx *bolt.Tx) error {
-		id := tx.Bucket(bNames).Get([]byte(name))
+		id := tx.Bucket(bNames).Get(nameKey(name, domain))
 		if id == nil {
 			return ErrNotFound
 		}
@@ -129,7 +145,84 @@ func (s *Store) GetIdentityByName(name string) (*Identity, error) {
 	return &out, nil
 }
 
-// ListIdentities returns every identity sorted by name.
+// AssignDomain gives every identity that has no domain the one named, and
+// rebuilds the names bucket under addresses. It is the migration from a
+// database in which every identity lived on the service's single domain:
+// each stays exactly where it was, and from then on it stays there whatever
+// domains come and go. It reports how many identities it moved,
+// and does nothing once none is left to move.
+//
+// An identity whose name is already taken on that domain is left without
+// one (skipped) and not failed on: the service has to start, and an operator
+// can only move or delete the identity from a running Admin UI.
+func (s *Store) AssignDomain(domain string) (moved, skipped int, err error) {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		return 0, 0, errors.New("assign domain: no domain")
+	}
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		ids := tx.Bucket(bIdentities)
+		var all []*Identity
+		pending := 0
+		if err := ids.ForEach(func(_, v []byte) error {
+			var id Identity
+			if err := json.Unmarshal(v, &id); err != nil {
+				return err
+			}
+			if id.Domain == "" {
+				pending++
+			}
+			all = append(all, &id)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if pending == 0 {
+			return nil
+		}
+		// Identities that already have a domain keep their addresses first.
+		sort.SliceStable(all, func(i, j int) bool { return all[i].Domain != "" && all[j].Domain == "" })
+		owner := map[string]string{}
+		for _, id := range all {
+			if id.Domain == "" {
+				if owner[string(nameKey(id.Name, domain))] != "" {
+					skipped++
+				} else {
+					id.Domain = domain
+					if err := put(ids, id.ID, id); err != nil {
+						return err
+					}
+					moved++
+				}
+			}
+			owner[string(nameKey(id.Name, id.Domain))] = id.ID
+		}
+		names := tx.Bucket(bNames)
+		var old [][]byte
+		_ = names.ForEach(func(k, _ []byte) error {
+			old = append(old, append([]byte(nil), k...))
+			return nil
+		})
+		for _, k := range old {
+			if err := names.Delete(k); err != nil {
+				return err
+			}
+		}
+		for key, id := range owner {
+			if err := names.Put([]byte(key), []byte(id)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return moved, skipped, nil
+}
+
+// ListIdentities returns every identity sorted by domain, then name, so that
+// a domain's identities are together.
 func (s *Store) ListIdentities() ([]*Identity, error) {
 	var out []*Identity
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -142,7 +235,12 @@ func (s *Store) ListIdentities() ([]*Identity, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Domain != out[j].Domain {
+			return out[i].Domain < out[j].Domain
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out, err
 }
 
@@ -154,7 +252,7 @@ func (s *Store) DeleteIdentity(id string) error {
 		if err := get(tx.Bucket(bIdentities), id, &old); err != nil {
 			return err
 		}
-		_ = tx.Bucket(bNames).Delete([]byte(old.Name))
+		_ = tx.Bucket(bNames).Delete(nameKey(old.Name, old.Domain))
 		now := time.Now().UTC()
 		conns := tx.Bucket(bConnections)
 		if err := conns.ForEach(func(k, v []byte) error {
@@ -242,6 +340,51 @@ func invIndexKey(identityID string, created time.Time, hash string) []byte {
 	k = append(k, 0)
 	k = append(k, ts[:]...)
 	return append(k, hash...)
+}
+
+// AssignInvoiceAddresses records the address of every invoice that has none,
+// from its identity, and is called at start, before any identity can be
+// moved. An invoice issued before addresses were recorded was issued for the
+// address its identity has at the first start afterwards, and only then: once
+// the identity moves, nothing else says what that address was. An address
+// that is recorded is never changed, so later starts do nothing to it.
+// Deleted identities and identities without a domain leave their invoices
+// unchanged.
+//
+// It reads every invoice, as OpenInvoices does on each reconcile.
+func (s *Store) AssignInvoiceAddresses() error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		invoices := tx.Bucket(bInvoices)
+		var updates []Invoice
+		if err := invoices.ForEach(func(_, raw []byte) error {
+			var inv Invoice
+			if err := json.Unmarshal(raw, &inv); err != nil {
+				return err
+			}
+			if inv.Address != "" {
+				return nil
+			}
+			var id Identity
+			if err := get(tx.Bucket(bIdentities), inv.IdentityID, &id); errors.Is(err, ErrNotFound) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			if id.Domain != "" {
+				inv.Address = id.Address()
+				updates = append(updates, inv)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for i := range updates {
+			if err := put(invoices, updates[i].PaymentHash, &updates[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // UpdateInvoice applies fn to the stored invoice inside one write
@@ -462,10 +605,10 @@ func (s *Store) Reseal(old, fresh *Sealer) error {
 			}
 			var err error
 			if id.ZapSecretEnc, err = reseal(id.ZapSecretEnc); err != nil {
-				return fmt.Errorf("identity %s zap key: %w", id.Name, err)
+				return fmt.Errorf("identity %s zap key: %w", id.Address(), err)
 			}
 			if id.NWCSecretEnc, err = reseal(id.NWCSecretEnc); err != nil {
-				return fmt.Errorf("identity %s nwc key: %w", id.Name, err)
+				return fmt.Errorf("identity %s nwc key: %w", id.Address(), err)
 			}
 			return put(ids, id.ID, &id)
 		}); err != nil {

@@ -72,10 +72,10 @@ TLS to LND: `lnd-startos` issues `tls.cert` with `sdk.getSslCertificate`, so the
 
 | Id | Type | Port | Served by | Exposure |
 |---|---|---|---|---|
-| `public` | `api` | 8080 | edge | the only interface you add a public domain to. StartOS terminates TLS (Let's Encrypt) and forwards HTTP. Paths: `/.well-known/lnurlp/{name}`, `/lnurlp/{name}/callback`, `/lnurlp/{name}/verify/{hash}` (LUD-21), `/.well-known/nostr.json`, `/relay` (WebSocket upgrade, NIP-11 on `Accept: application/nostr+json`), `/health`. Everything else 404, or the optional static site (§4.5). |
+| `public` | `api` | 8080 | edge | the only interface you add a public domain to (any number of them since §16). StartOS terminates TLS (Let's Encrypt) and forwards HTTP. Paths: `/.well-known/lnurlp/{name}`, `/lnurlp/{name}/callback`, `/lnurlp/{name}/verify/{hash}` (LUD-21), `/.well-known/nostr.json`, `/relay` (WebSocket upgrade, NIP-11 on `Accept: application/nostr+json`), `/health`. Everything else 404, or the optional static site (§4.5). |
 | `admin` | `ui` | 8081 | core | LAN/Tor only by convention; password-protected (package-generated, `set-password` action like openclaw-startos). Never give it a domain; the package docs and a `preferredLauncherAddress` steer the launcher to `.local`. |
 
-Keeping the relay on the same port/path as the public API means one domain, one certificate, one firewall rule, and an NWC URI of `nostr+walletconnect://<svc-pubkey>?relay=wss://pay.example.com/relay&secret=…&lud16=name@pay.example.com`.
+Keeping the relay on the same port/path as the public API means one domain, one certificate, one firewall rule, and an NWC URI of `nostr+walletconnect://<svc-pubkey>?relay=wss://pay.example.com/relay&secret=…&lud16=name@pay.example.com`. With several domains (§16) it is still one port, one relay and one rule; each identity's URI names its own domain.
 
 Client IP: a `protocol: 'http'` binding gets `addXForwardedHeaders: true` by default (start-core `knownProtocols`), and `AddSslOptions` documents it as "the OS reverse proxy adds `X-Forwarded-Proto: https` and `X-Forwarded-For: <client-ip>` … implies HTTP-aware proxying". So the edge does see the client IP for domain traffic. It must only *trust* the rightmost `X-Forwarded-For` value, since a LAN host can reach the bridge port directly and write the header itself; the worst that spoofing buys is a LAN host evading its own per-IP limit, so per-IP limits stay a second layer behind the per-identity and global buckets. WebSocket through that proxy is confirmed in practice: Lundog's box runs a Let's Encrypt domain over StartTunnel and LNbits's Nostr relay WebSockets work through it, so `/relay` on the same binding is fine.
 
@@ -96,13 +96,15 @@ Everything the public internet can make `core` do passes through `run/core/edge-
 | `verify_invoice` | `payment_hash` (32 bytes hex) | LUD-21 answer only for hashes this package created; preimage returned only once settled |
 | `status` | none | returns the one boolean `/health` needs (core can reach LND); nothing operator-identifying. The edge asks at most once every 10 s (§4.2, abuse limits) |
 
+Since §16 an identity is named by its address, so `create_invoice` and `verify_invoice` both carry a `domain` beside the name (≤ 253 bytes, the name ≤ 64, checked before any lookup), and `verify_invoice` answers only for the address it is asked as. Still three request types.
+
 This is the only injection point from the internet into a process that holds credentials, and `create_invoice` is the only one with attacker-chosen content, so its bounds are the ones to fuzz in CI. There is deliberately no generic "query" or "admin" message on this socket; the admin UI reaches core by its own listener on the admin interface.
 
 ### 4.4 Package surface (actions, tasks, health, backups)
 
 Actions: `set-primary-domain` (the bolt12-pay pattern — pick one of the `public` interface's non-local addresses; drives the `lud16` domain, NIP-05 domain and relay URL); `set-admin-password`; `enable-sending` / `raise-caps` (the authorization ceremony, §5.3); `rebake-credentials` (restarts the service: the guard deletes its two LND root keys and bakes under new ones, so it renews and revokes at once, §15.2; e.g. after LND's `revoke-macaroons`, or when a credential may have been copied); `rotate-master-key` (§7.1); `show-status` (guard view: wallet state, credential expiry, caps, middleware registered or not).
 
-Tasks: `set-primary-domain` and `set-admin-password` both raised `critical` (shown as Required, gating start) at install and until done; the domain task comes back if the chosen domain disappears. (The first draft copied bolt12-pay's `critical`-only-on-loss; that package still runs without a domain, this one has nothing to do without one — changed 2026-10-21 after the first install showed it as merely Recommended.)
+(`set-primary-domain` and its task were removed on 2026-11-29: §16.1.) Tasks: `set-primary-domain` and `set-admin-password` both raised `critical` (shown as Required, gating start) at install and until done; the domain task comes back if the chosen domain disappears. (The first draft copied bolt12-pay's `critical`-only-on-loss; that package still runs without a domain, this one has nothing to do without one — changed 2026-10-21 after the first install showed it as merely Recommended.)
 
 Health: `edge` — `/health` 200 `{"ok":true}` (503 `{"ok":false}` when core or LND does not answer) and relay NIP-11 answers; `core` — socket up and LND `GetInfo` through the recv macaroon succeeds; `guard` — credentials present, >1h from expiry, middleware registered (the guard reports this on its socket; if the middleware is down the spend macaroon is *dead*, not unrestricted, because LND rejects a custom caveat with no middleware registered — brollyzapper verified this and we inherit it).
 
@@ -121,7 +123,7 @@ On StartOS a domain is assigned to one interface of one package, with no path-ba
 | **Subdomain** | `ln.yourdomain.com` | `alias@ln.yourdomain.com` | `alias@ln.yourdomain.com` | `alias@yourdomain.com` | root stays free for anything |
 | **Root** | `yourdomain.com` | `alias@yourdomain.com` | `alias@yourdomain.com` (and `_@yourdomain.com`, which clients display as just the domain) | `alias@yourdomain.com` | served by `edge` as static files (below), or none |
 
-To make the root layout viable without giving up a site, `edge` serves an optional **static site** from `main/site/` at `/` (everything not matched by the well-known, `/lnurlp/`, `/relay` and `/health` routes): plain files, no templating, no uploads through the public interface, `index.html` fallback, cache headers — a feature that costs nothing in attack surface because `edge` already holds no secrets and already is a static-content server for the LNURL and NIP-05 documents. A dynamic site cannot live there; for that case use the subdomain layout.
+To make the root layout viable without giving up a site, `edge` serves an optional **static site** from `main/site/` (since §16.5 one per domain, `main/sites/<domain>/`) at `/` (everything not matched by the well-known, `/lnurlp/`, `/relay` and `/health` routes): plain files, no templating, no uploads through the public interface, `index.html` fallback, cache headers — a feature that costs nothing in attack surface because `edge` already holds no secrets and already is a static-content server for the LNURL and NIP-05 documents. A dynamic site cannot live there; for that case use the subdomain layout.
 
 **Managing the site's files (2026-11-17).** Until now the only way to fill `site/` was a file manager or SSH on the box, which not every operator has. Two StartOS actions replace that: **Upload Site** takes one zip archive and **Remove Site** empties the folder. An action was chosen over a file manager in the Admin UI because of where the work happens. StartOS authenticates the operator, receives the bytes, enforces the size limit and writes the file; neither daemon parses an upload, and core — the process with the keys and the LND credential — still has no access to `site/` at all, where an Admin UI page would have needed write access to a folder the public side serves. The price is the floor: action file uploads arrived in StartOS 0.4.2 (start-sdk 4.1.0, merged upstream 2026-11-07 and tested there with mocks only), so the package now requires it.
 
@@ -402,3 +404,118 @@ Everything above was first proven against the fake LND only. It was then run on 
   Both were then run on the node. With the receive root key deleted by `lncli deletemacaroonid`, the next LNURL callback was refused, core told the guard, and a new credential was baked 175 ms after the refusal; the payer's retry got its invoice and it settled. With Revoke Macaroons run again, the guard's registration was refused fourteen seconds after LND went down, the guard exited five seconds later with code 3, the runtime started it again at once, and it deleted both keys and baked both credentials within two tenths of a second: about twenty seconds from LND's restart to working credentials, with nothing done by hand, after which a paired wallet read its balance and paid an invoice. The runtime logs the exit as a crashed daemon and a failed health check, which is what it looks like from outside and clears with the restart.
 
 Not testable on one node: a relay replaying an identical request (an honest relay drops the duplicate first), the guard refusing to bake when a key deletion fails, a restore beside a different LND, and the hold-invoice cases of §13, which need a second node.
+
+## 16. Several domains, one identity on each (2026-11-29)
+
+Until now the service had one domain: the one chosen with Set Primary Domain. Every address was `name@<that domain>`, and a name was unique across the whole service. The request was for several public domains with different identities on each: one domain per identity, the same name allowed on two domains as two identities, a site per domain, and an Admin UI that says which is which.
+
+### 16.1 The rule
+
+Every domain of the Public interface that StartOS serves over TLS is a domain of this service. Nothing is configured per domain; the package reads the interface's addresses (domain names served over TLS) and hands core the list. An identity is on exactly one of them, and its address, `name@domain`, is what identifies it everywhere a name used to.
+
+`alice@a.example` and `alice@b.example` therefore have nothing in common: separate records, zap and wallet keys, balances, histories and connections. The alternative, one identity answering under every domain, was not what was asked for and has a real cost: the LNURL metadata an invoice commits to names an address, so one identity with two addresses would either lie in one of them or need two metadata strings and two description hashes for one wallet.
+
+**No domain is primary.** The first version of this change, the same day, kept Set Primary Domain as the default for a new identity. That left an action, a Required task and a restart behind a word that suggested more than it did: it moved nothing, and its one lasting effect was to preselect an option. Worse, a preselected domain is how an identity ends up on the wrong one, and an identity on the wrong domain has the wrong address. So the action and its task are gone. The Admin UI's form for a new identity starts with no domain selected when there are several, and a choice is required, by the browser and again by core; with exactly one domain there is nothing to choose and it is that one. Core has no default at all: `NewIdentity` takes the domain.
+
+What the task did for a new installation, telling the operator in StartOS to add a domain, is done by a health check, **Public domains**: it lists the domains, or shows a waiting state that says to add one to the Public interface. The service starts without a domain, as the Admin UI has to be reachable to set anything up; the dashboard says the same thing there.
+
+What the stored choice still does is in §16.6.
+
+### 16.2 Which domain a request is for
+
+Edge reads it from the `Host` header. The OS proxy is HTTP-aware and passes the header on; the SDK documents what it adds (`X-Forwarded-For`, and `X-Forwarded-Proto` on the TLS leg) and that it strips every client-supplied `X-Forwarded-*` header, so there is no `X-Forwarded-Host` to consult and none is. The header is the client's to set, and that costs nothing: every answer edge gives is public, and each one names its own domain (callback, verify URL, metadata), so a request that lies about its host learns only what an honest one could have asked.
+
+Two cases for a host that is none of the service's domains (the `.local` name, the onion address, a bare IP):
+
+- *One domain served.* The request is answered as that domain. This is what the service has always done, and health checks and operators poking at the `.local` address rely on it.
+- *Several served.* No identity's document, no NIP-05 names and no site: 404, or the default page at `/`. Any guess would hand one domain's identities to a request meant for another.
+
+`/relay` and `/health` do not depend on the host.
+
+### 16.3 Everything that names an identity names its domain
+
+- **The store.** The `names` index is keyed by address. `PutIdentity` refuses a second identity at the same address and nothing else, and releases the old key when a name or domain changes. The list is sorted by domain, then name, which is the order the Admin UI shows.
+- **The document core publishes for edge** lists the served domains and gives each entry its domain and the base URL that domain is served at. The base URL is carried, not rebuilt as `https://<domain>`: StartOS says what URL an address has, and the end-to-end test runs on a port.
+- **The edge→core socket** (§4.3). `create_invoice` and `verify_invoice` carry `domain`, bounded like every other field. Core looks the identity up by both parts; an empty domain is "unknown". `verify_invoice` is answered only for the address edge asks as, so an invoice of `alice@a.example` is "unknown" when asked about under `b.example`. Disabling an identity withdraws its document and stops new invoices, but its existing invoices remain verifiable; core checks their ownership without requiring the identity to be in edge's enabled-only document, and checks it against the address recorded on the invoice when it was issued (§16.11). Edge settles only which domain the request is for and that the name could be a name. Per AGENTS.md this is a protocol change to two existing request types and not a new one, and it has its end-to-end test.
+- **The invoice limiter** at the edge is keyed by address, so traffic at one `alice` does not use up the other's budget.
+- **Nostr Wallet Connect.** A connection string names `wss://<the identity's domain>/relay` and carries the address as `lud16`. It used to name the service's one domain's relay; naming the identity's own means a string depends on no domain but its own.
+- **Logs** give the address where they gave the name, since a name no longer says which identity. The edge access log gains the `host` of each request.
+
+### 16.4 One relay under every name
+
+There is one embedded relay, reachable as `wss://<domain>/relay` on each domain. Core dials it over loopback under any of those names (`OwnRelay`), so two of an identity's relay URLs that are both this relay are one connection, and the reply-size budget for the embedded relay applies whichever name an identity's settings use.
+
+A domain that has left the service is not a name for the relay any more. Receipts for an identity still on such a domain go to the embedded relay over loopback, as every receipt does; the departed domain is never dialled as if it were ours, since it may by then be someone else's.
+
+Edge no longer gives the relay a URL of its own. The relay library uses one only for NIP-42, for relative icon URLs in its NIP-11 document and for its management API, none of which this relay has, and with nothing set it takes the host of each request, which is right under every domain.
+
+### 16.5 A site per domain
+
+`sites/<domain>/` replaces `site/`. Edge mounts `sites/` read-only and serves the folder of the domain a request is for, under the rules it had (§4.5). The Upload Site and Remove Site actions take the domain from a select; `edge site install|remove` takes `-sites` and `-domain`, checks in Go that the domain is a DNS name before it becomes a path segment, and refuses a link or a file where the folder would be, because the install that follows runs as root. Remove Site deletes the folder too, and offers every domain that still has one, so the site of a domain that has left the interface can be taken away.
+
+At start, the one site from before (`site/`) is moved to `sites/<legacy domain>/` (§16.6) by `edge site migrate`, called from the volume preparation. It is a rename; nothing is merged or deleted. If that domain already has a site the old folder is left where it is, with a `site.migrated` marker beside it: this decision survives later starts, so Remove Site cannot be undone by republishing the retained legacy site. A failed migration is still retried. An installation that never chose a domain keeps its `site/`, unserved.
+
+### 16.6 Existing installations
+
+An installation from before this change (released as 0.1.0:0; this is 0.1.1:0) has the URL Set Primary Domain stored, in `store.json`. The version migration is empty: the package's code cannot open core's database, so the change is made by the service when it starts, in a way that is safe to repeat, which also covers a restored backup from the older version. Nothing writes it any more, and it is read for one purpose (the *legacy domain*, `LEGACY_DOMAIN` to core and to the volume preparation): at the first start, core writes every identity that has no domain down as being on it (`AssignDomain`), which is where each of them was. Addresses, keys and connections are unchanged, and connection strings already issued name that domain's relay, which is still the relay. From then on they stay there, and the stored value does nothing a second time.
+
+The stored value is read as it is, whether or not that domain is still on the interface. The first version asked the SDK for the stored URL *if it was still offered*, so an installation whose domain had gone would have had its identities left without one, or put on whatever was served. They were on that domain; if it is gone they are on a domain that is not served (§16.7), and that is what the Admin UI should say. Nor is the legacy domain served for being named: only the interface decides that. An installation with no stored choice assigns nothing, even if it has exactly one domain: a guess there would be a default by another name.
+
+If a name is already taken on the legacy domain (possible only if identities were created on it explicitly before the stored value was first seen), that identity is left without a domain and logged, and the service starts: failing the start would leave the operator with no Admin UI to resolve it in.
+
+Edge reads a document from before this change as one domain with every identity on it, for the moment between its own start and core rewriting the file.
+
+### 16.7 Moving an identity, and losing a domain
+
+An identity can be moved to another served domain on its page. The store refuses a move onto a taken address and core refuses one to a domain that is not served. Its old address stops resolving at once. Apps already connected keep working while the old domain still points here, because the relay is the same relay.
+
+A domain removed from the Public interface takes nothing with it. Its identities stay on it: moving them somewhere is the operator's decision, and the domain may be coming back. Until then their addresses resolve nowhere, the Admin UI marks them and says so under Needs attention, they can still be edited and moved, and no connection string is issued for one (it would name a relay nobody can reach) unless the identity has an NWC relay of its own.
+
+Found on the way: the Admin UI's save handler declared a second `err` inside its `if`, so a refused change was reported as "Saved". It mattered now that a save can be refused for its domain.
+
+### 16.8 What this does not do
+
+- **It is not privacy.** Every identity is paid by one node, from one IP address, behind one relay. Two domains on one service are linkable by anyone who looks at the invoices.
+- **Tor and `.local`** resolve identities only while there is one domain (§16.2).
+- **Adding or removing a domain restarts the service,** which is how core learns of it. Wallet connections drop for a few seconds, as on any restart.
+- **Private (LAN-only) domains count.** A wallet outside the LAN cannot pay an identity on one.
+- **A site uploaded for the legacy domain between an upgrade and the first start** keeps the old `site/` from being moved; it stays on the volume, unserved.
+
+### 16.9 Tests
+
+`internal/e2e` runs guard, core and edge with two domains and `alice` on both: each domain's own document, callback and verify URL; an invoice that belongs to the right identity and commits to metadata naming the right address; verify refused across domains; the payment credited to one `alice` only; a wallet's `make_invoice`; and the two socket requests with a missing, foreign or oversized domain. Edge, core, the store, the Admin UI and the site tool have their own tests for the rules above, including the upgrade path and a domain that leaves. Sixty-five rules were each removed in turn, and each removal fails a test.
+
+### 16.10 On the node (2026-11-30)
+
+Installed over the running build on a live node (StartOS, LND 0.21), which had one domain, identities on it and a site.
+
+- **The upgrade.** The identities and the site came through on the domain they were on, with nothing done by hand.
+- **A second domain,** a subdomain of the first, added to the Public interface. It was picked up after the restart and served beside its parent, which also settles that the proxy delivers the `Host` header as edge needs it: each domain answered for its own identities.
+- **An identity on the new domain.** Zaps were sent and received between identities on this node, and with a user on another node.
+- **Sites.** The new domain showed the default page; an uploaded archive was served there; Remove Site took it down again; the first domain's site was untouched throughout.
+- **Moving an identity** to the other domain, and then paying it at its new address over Lightning.
+- **A domain that leaves.** With an identity moved onto the subdomain, the subdomain was removed from the interface. The dashboard's Needs attention box named it and the identity was marked in the list beside its address.
+- **No domain at all.** The remaining domain was then disabled. The Public domains check showed its waiting state, a clock with the message to add a domain, and the Admin UI said the service had no public domain. With the domain enabled again and the test identity deleted, every warning cleared.
+
+Not exercised on the node: a fresh installation, an installation whose stored domain is already gone at the upgrade, a name clash during the upgrade, and asking for a connection string for an identity whose domain has left. Those rest on the tests above.
+
+### 16.11 Review of the pull request (2026-11-30)
+
+The reviewer found two things, both real, both confirmed by running the tests that came with the proposal against the code as it stood. The proposal is applied as it was written; two things were added to the first.
+
+**An invoice outlived its identity's place in the document.** For verify, edge looked the identity up in the document core publishes, to settle whose invoice was being asked about. The document lists the identities that take payments now; a disabled identity is not in it. So disabling an identity turned every invoice it had already issued into "unknown invoice", including one a payer had just paid and whose wallet was polling the verify URL. Before this change edge had passed the name straight to core; the lookup was added to bind verify to an address, and bound it to the wrong thing. Edge now settles the domain and leaves ownership to core, which has the invoice.
+
+Two additions:
+
+- *The same hole, by another door: moving an identity.* Core compared the address asked about with the identity's address now. An identity moved to another domain has a different address now, so its outstanding invoices became unknown at the URL the payer holds, just as a disabled one's had. Each invoice now records the address it was issued for, and verify compares against that. The rule in §16.3, that an invoice is verified as the address it was created for and no other, is then literally what the code does. At startup, after assigning the legacy domain to identities, core records each legacy invoice's missing address from its identity before any identity can be edited. Subsequent starts keep recorded addresses unchanged, including after an identity moves. Deleted identities and identities without a domain cannot supply an address and leave their invoices unchanged.
+- *Edge checks that the name could be one.* With the lookup gone, any string in the path would have reached core, at whatever length a URL allows. Core bounds it, but the socket carries frames of at most 8 KiB and a stranger should not be the one to find out what an oversized one does. A name that is not a valid name is "unknown invoice" at the edge.
+
+*Second round.* The first version of that addition let an invoice from before addresses were recorded fall back to its identity's current address. The reviewer pointed out that this was the hole once more, for exactly the invoices an upgrade brings with it: move the identity, and its older invoices follow it to the new address and are unknown at the one they were issued for. The fallback could not be right, because after a move nothing says what the old address was. So it is written down while it is still known: at start, after the legacy domain is assigned (§16.6) and before the Admin UI can move anything, every invoice without an address is given its identity's. A recorded address is never changed, so the pass does nothing on later starts. The fallback remains only as a net under an invoice that has no address because its identity had none to give.
+
+On the node (2026-11-30), with this installed: an invoice settled under an earlier build, which had no address recorded, verified at the address it was issued for; the identity was then moved to the other domain, and the invoice still verified at the old address and not at the new one.
+
+**Remove Site could be undone by a restart.** When the legacy domain already has a site at the upgrade, the old `site/` is left where it is (§16.5). Nothing recorded that this had been decided. If the operator later removed that domain's site, the next start found an old site and no destination, and moved it in: a site the operator had taken down, and never chosen, was published. The decision is now written down beside the folder (`site.migrated`), and a start that finds it leaves the old folder alone. A migration that failed leaves no marker and is tried again.
+
+**On the node (2026-11-30).** With both commits installed on the live node, an invoice was fetched by hand from an identity's callback and the identity then disabled: its address stopped resolving, verify answered "not settled" where it had answered 404, and after the invoice was paid from another node verify showed it settled with its preimage and the identity was credited. The same with an identity moved to the other domain while its invoice was outstanding: the invoice verified at the old address and not at the new, before and after it was paid. A name that could not be one was refused. The site case was not staged on the node; it rests on its test.
+
+The log showed one thing worth writing down, which is as designed and older than this change. A payment that arrives for a disabled identity is credited, but the wallet notification for it is refused by the embedded relay ("not a wallet service key"). A disabled identity's wallet is switched off: its keys are not in the document the relay goes by, and core serves it no requests. Core still tries to send the notification and logs the refusal. A connected app sees the payment in its history once the identity is enabled again.

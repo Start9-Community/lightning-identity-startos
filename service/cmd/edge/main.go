@@ -32,7 +32,7 @@ func main() {
 	identitiesDir := httpx.Env("IDENTITIES_DIR", "/identities")
 	coreSock := httpx.Env("CORE_SOCKET", "/run/lightning-identity/core/edge-core.sock")
 	dataDir := httpx.Env("EDGE_DATA", "/edge")
-	siteDir := httpx.Env("SITE_DIR", "")
+	sitesDir := httpx.Env("SITES_DIR", "")
 
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		logger.Error("edge data dir", "err", err)
@@ -51,8 +51,7 @@ func main() {
 	doc := ids.Doc()
 	rl := relay.New(relay.Options{
 		Name:        "lightning-identity relay",
-		Description: "Relay for the Lightning Addresses, zap receipts and Nostr Wallet Connect served on this domain.",
-		ServiceURL:  doc.RelayURL,
+		Description: "Relay for the Lightning Addresses, zap receipts and Nostr Wallet Connect served here.",
 		Identities:  ids,
 		Store:       rstore,
 		Log:         log.New(os.Stdout, "[relay] ", log.LstdFlags),
@@ -75,7 +74,7 @@ func main() {
 		Identities:        ids,
 		Core:              &ipc.Client{Path: coreSock, Timeout: 20 * time.Second},
 		Relay:             rl,
-		SiteDir:           siteDir,
+		SitesDir:          sitesDir,
 		Log:               logger,
 		InvoicesPerMinute: httpx.EnvInt("EDGE_INVOICES_PER_MINUTE", 60),
 		RequestsPerMinute: httpx.EnvInt("EDGE_REQUESTS_PER_MINUTE", edge.DefaultRequestsPerMinute),
@@ -97,7 +96,7 @@ func main() {
 		defer c()
 		_ = hs.Shutdown(shutdownCtx)
 	}()
-	logger.Info("edge: listening", "addr", listen, "site", siteDir != "", "domain", doc.Domain)
+	logger.Info("edge: listening", "addr", listen, "sites", sitesDir != "", "domains", doc.Domains)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("edge", "err", err)
 		os.Exit(1)

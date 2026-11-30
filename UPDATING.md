@@ -14,7 +14,11 @@ There is no upstream: `service/` in this repository is the application and
    service change bumps the semver and the rev resets to 0.
 3. Add a migration only when on-disk data changes: `core.db` is bbolt with
    JSON values and tolerates added fields; a renamed bucket or a changed
-   `edge.json` shape needs one.
+   `edge.json` shape needs one. The package's own code cannot open
+   `core.db`, so such a migration lives in the service, runs at start and
+   has to be safe to run every time: 0.1.1 re-keys identities by address
+   and moves `site/` that way (`docs/design.md` § 16.6), with an empty
+   `up` in `current.ts`.
 4. `make` (needs Docker, `start-cli` and a packaging workspace), install, and
    walk `instructions.md` § Getting set up once more before publishing.
 

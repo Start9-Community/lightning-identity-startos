@@ -1,7 +1,7 @@
 {{template "head" .}}
-<p class="back">{{if .New}}<a href="/">← Dashboard</a>{{else}}<a href="/identities/{{.Identity.ID}}">← {{.Identity.Name}}</a>{{end}}</p>
+<p class="back">{{if .New}}<a href="/">← Dashboard</a>{{else}}<a href="/identities/{{.Identity.ID}}">← {{.Identity.Address}}</a>{{end}}</p>
 <div class="card">
-<h1>{{if .New}}New identity{{else}}Edit {{.Identity.Name}}{{end}}</h1>
+<h1>{{if .New}}New identity{{else}}Edit {{.Identity.Address}}{{end}}</h1>
 {{if .Error}}<p class="bad">{{.Error}}</p>{{end}}
 {{template "identity_fields" .}}
 </div>
@@ -13,6 +13,9 @@
 <div>
 <label for="name">Name (the part before @; use <code>_</code> for the bare domain NIP-05)</label>
 <input type="text" id="name" name="name" value="{{.Identity.Name}}" required pattern="[a-z0-9._-]{1,64}" {{if not .New}}readonly{{end}}>
+<label for="domain">Domain (the part after @){{if not .New}}; changing it moves the identity, and the old address stops resolving{{end}}</label>
+{{if .DomainChoices}}<select id="domain" name="domain" required>{{if not .Identity.Domain}}<option value="" selected disabled>Choose a domain…</option>{{end}}{{range .DomainChoices}}<option value="{{.}}"{{if eq . $.Identity.Domain}} selected{{end}}>{{.}}</option>{{end}}</select>
+{{else}}<p class="bad">This service has no public domain yet. Add one to the <b>Public</b> interface in StartOS first.</p>{{end}}
 <label for="display_name">Display name (shown to payers)</label>
 <input type="text" id="display_name" name="display_name" value="{{.Identity.DisplayName}}" maxlength="64">
 <label for="user_pubkey">Your Nostr pubkey for NIP-05 (npub or hex; optional)</label>
@@ -28,7 +31,7 @@
 <label for="comment_allowed">Comment length allowed (0 = no comments)</label>
 <input type="number" id="comment_allowed" name="comment_allowed" value="{{.Identity.CommentAllowed}}" min="0" max="1024">
 <label for="nwc_relay">NWC relay (blank = this service's own relay)</label>
-<input type="text" id="nwc_relay" name="nwc_relay" value="{{.Identity.NWCRelay}}" placeholder="{{if .Config.RelayURL}}{{.Config.RelayURL}}{{else}}wss://<your domain>/relay{{end}}">
+<input type="text" id="nwc_relay" name="nwc_relay" value="{{.Identity.NWCRelay}}" placeholder="wss://<the identity's domain>/relay">
 <label for="relays">Extra relays for zap receipts (one per line; the zapper's relays and this service's relay are always used)</label>
 <textarea id="relays" name="relays">{{join .Identity.Relays "\n"}}</textarea>
 </div>

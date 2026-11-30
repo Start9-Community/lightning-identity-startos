@@ -15,7 +15,17 @@ own core        "$CORE_UID"  0700   # core.db, master.key
 own identities  "$CORE_UID"  0755   # edge.json: core writes, edge reads
 own credentials "$GUARD_UID" 0755   # recv.macaroon: guard writes, core reads
 own guard       "$GUARD_UID" 0700   # guard state, authorizations
-mkdir -p "$root/site"; chmod 0755 "$root/site"   # optional static site, operator-owned
+# Optional static sites, one folder per domain, operator-owned.
+mkdir -p "$root/sites"; chmod 0755 "$root/sites"
+# The one site from before sites were per domain was served on the domain
+# the service had then (LEGACY_DOMAIN: what Set Primary Domain had stored),
+# so that is whose it becomes. Nothing is merged or deleted: if that domain
+# already has a site, the old folder is left where it is. An installation
+# that never chose a domain has no telling whose it was, and it stays.
+if [ -n "${LEGACY_DOMAIN:-}" ] && { [ -e "$root/site" ] || [ -L "$root/site" ]; }; then
+  /usr/local/bin/edge site migrate -from "$root/site" -sites "$root/sites" -domain "$LEGACY_DOMAIN" \
+    || echo "prepare-volume: the old site folder was not moved; it is still at site/ on the volume" >&2
+fi
 # Where the Upload Site action receives an archive. No daemon mounts it. An
 # archive is deleted once it has been unpacked; what is left after two hours
 # was abandoned (a prepared upload lives 30 minutes, a transfer an hour).

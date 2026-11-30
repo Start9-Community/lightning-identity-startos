@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,23 +16,69 @@ func TestIdentitiesAndNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	a := &Identity{ID: "a", Name: "Alice", CreatedAt: time.Now()}
+	a := &Identity{ID: "a", Name: "Alice", Domain: "A.example", CreatedAt: time.Now()}
 	if err := s.PutIdentity(a); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.GetIdentityByName("ALICE"); err != nil {
-		t.Fatalf("name lookup is case-insensitive: %v", err)
+	if _, err := s.GetIdentityByAddress("ALICE", "a.EXAMPLE"); err != nil {
+		t.Fatalf("address lookup is case-insensitive: %v", err)
 	}
-	b := &Identity{ID: "b", Name: "alice"}
+	b := &Identity{ID: "b", Name: "alice", Domain: "a.example"}
 	if err := s.PutIdentity(b); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("expected ErrNameTaken, got %v", err)
 	}
+	// The same name on another domain is another identity, and neither
+	// lookup finds the other.
+	b.Domain = "b.example"
+	if err := s.PutIdentity(b); err != nil {
+		t.Fatalf("the same name on another domain: %v", err)
+	}
+	if got, err := s.GetIdentityByAddress("alice", "b.example"); err != nil || got.ID != "b" {
+		t.Fatalf("alice@b.example = %v, %v", got, err)
+	}
+	if got, err := s.GetIdentityByAddress("alice", "a.example"); err != nil || got.ID != "a" {
+		t.Fatalf("alice@a.example = %v, %v", got, err)
+	}
+	if _, err := s.GetIdentityByAddress("alice", "c.example"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("alice on a domain she is not on: %v", err)
+	}
+	// Moving b onto a's domain is refused while a has the name there...
+	b.Domain = "a.example"
+	if err := s.PutIdentity(b); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("a move onto a taken address: %v", err)
+	}
+	b.Domain = "b.example"
 	a.Name = "alicia"
 	if err := s.PutIdentity(a); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.GetIdentityByName("alice"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.GetIdentityByAddress("alice", "a.example"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("old name should be released")
+	}
+	// ...and allowed once the address is free, which frees the one it left.
+	if err := s.PutIdentity(b); err != nil {
+		t.Fatal(err)
+	}
+	b.Domain = "a.example"
+	if err := s.PutIdentity(b); err != nil {
+		t.Fatalf("a move onto a free address: %v", err)
+	}
+	if _, err := s.GetIdentityByAddress("alice", "b.example"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("the address an identity moved away from should be released")
+	}
+	// The list is grouped by domain, then by name.
+	for _, x := range []*Identity{{ID: "z", Name: "zed", Domain: "a.example"}, {ID: "y", Name: "amy", Domain: "b.example"}} {
+		if err := s.PutIdentity(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, _ := s.ListIdentities()
+	var order []string
+	for _, x := range all {
+		order = append(order, x.Address())
+	}
+	if got, want := strings.Join(order, " "), "alice@a.example alicia@a.example zed@a.example amy@b.example"; got != want {
+		t.Fatalf("list order:\n got %s\nwant %s", got, want)
 	}
 	c := &Connection{ID: "c1", IdentityID: "a", ClientPubkey: "pk", Methods: []string{"get_info"}, CreatedAt: time.Now()}
 	if err := s.PutConnection(c); err != nil {
@@ -43,6 +90,60 @@ func TestIdentitiesAndNames(t *testing.T) {
 	got, _ := s.GetConnection("c1")
 	if got.RevokedAt == nil {
 		t.Fatal("deleting an identity must revoke its connections")
+	}
+}
+
+func TestAssignInvoiceAddresses(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []*Identity{
+		{ID: "legacy", Name: "alice", Domain: "old.example"},
+		{ID: "unassigned", Name: "bob"},
+	} {
+		if err := s.PutIdentity(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, inv := range []*Invoice{
+		{PaymentHash: "legacy", IdentityID: "legacy"},
+		{PaymentHash: "recorded", IdentityID: "legacy", Address: "alice@earlier.example"},
+		{PaymentHash: "orphan", IdentityID: "deleted"},
+		{PaymentHash: "unassigned", IdentityID: "unassigned"},
+	} {
+		if err := s.PutInvoice(inv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AssignInvoiceAddresses(); err != nil {
+		t.Fatal(err)
+	}
+	for hash, want := range map[string]string{
+		"legacy": "alice@old.example", "recorded": "alice@earlier.example", "orphan": "", "unassigned": "",
+	} {
+		inv, err := s.GetInvoice(hash)
+		if err != nil || inv.Address != want {
+			t.Fatalf("invoice %s: %+v %v, want address %q", hash, inv, err, want)
+		}
+	}
+	id, err := s.GetIdentity("legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Domain = "new.example"
+	if err := s.PutIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AssignInvoiceAddresses(); err != nil {
+		t.Fatal(err)
+	}
+	for hash, want := range map[string]string{"legacy": "alice@old.example", "recorded": "alice@earlier.example"} {
+		inv, err := s.GetInvoice(hash)
+		if err != nil || inv.Address != want {
+			t.Fatalf("after a move and repeated assignment, invoice %s: %+v %v, want address %q", hash, inv, err, want)
+		}
 	}
 }
 

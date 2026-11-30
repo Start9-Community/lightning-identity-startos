@@ -79,7 +79,7 @@ func TestSendingEndToEnd(t *testing.T) {
 	svc, err := core.New(core.Config{
 		DataDir: filepath.Join(dir, "core"), CredentialsDir: credDir, IdentitiesDir: filepath.Join(dir, "identities"),
 		GuardSocket: filepath.Join(sockDir, "g.sock"), EdgeSocket: filepath.Join(sockDir, "e.sock"), EdgeUIDs: []uint32{me},
-		LNDRestURL: lndFake.srv.URL, LNDCAFile: lndFake.caFile, BaseURL: "https://pay.example", RelayURL: "wss://pay.example/relay",
+		LNDRestURL: lndFake.srv.URL, LNDCAFile: lndFake.caFile, Domains: []string{"https://pay.example"},
 		Log: logger,
 	})
 	if err != nil {
@@ -87,7 +87,7 @@ func TestSendingEndToEnd(t *testing.T) {
 	}
 	defer svc.Close()
 	n := nwc.New(svc, logger)
-	alice, err := svc.NewIdentity("alice", "Alice", "", false, 1000, 1_000_000_000, 100, nil, "")
+	alice, err := svc.NewIdentity(svc.Domains()[0], "alice", "Alice", "", false, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestSendingEndToEnd(t *testing.T) {
 	// bob's invoice settled with the real preimage, the LND invoice
 	// cancelled, no fee, nothing through the guard. With self-pay off it is
 	// refused up front instead of failing with "no route".
-	bob, err := svc.NewIdentity("bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
+	bob, err := svc.NewIdentity(svc.Domains()[0], "bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

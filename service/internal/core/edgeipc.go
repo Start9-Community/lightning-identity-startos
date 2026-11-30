@@ -34,7 +34,7 @@ func (s *Service) handleEdge(ctx context.Context, req ipc.Request) (any, error) 
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, errors.New("bad request")
 		}
-		if len(p.ZapRequest) > lnurl.MaxZapRequest || len(p.PayerData) > lnurl.MaxPayerData || len(p.Comment) > lnurl.MaxCommentAllowed {
+		if len(p.ZapRequest) > lnurl.MaxZapRequest || len(p.PayerData) > lnurl.MaxPayerData || len(p.Comment) > lnurl.MaxCommentAllowed || len(p.Identity) > lnurl.MaxName || len(p.Domain) > lnurl.MaxDomain {
 			return nil, errors.New("request too large")
 		}
 		source := store.SourceLNURL
@@ -43,6 +43,7 @@ func (s *Service) handleEdge(ctx context.Context, req ipc.Request) (any, error) 
 		}
 		inv, err := s.CreateInvoice(ctx, CreateInvoiceParams{
 			Identity:   strings.ToLower(p.Identity),
+			Domain:     strings.ToLower(p.Domain),
 			AmountMsat: p.AmountMsat,
 			Comment:    p.Comment,
 			PayerData:  p.PayerData,
@@ -57,11 +58,17 @@ func (s *Service) handleEdge(ctx context.Context, req ipc.Request) (any, error) 
 		var p struct {
 			PaymentHash string `json:"payment_hash"`
 			Identity    string `json:"identity"`
+			Domain      string `json:"domain"`
 		}
-		if err := json.Unmarshal(req.Params, &p); err != nil || len(p.PaymentHash) != 64 {
+		if err := json.Unmarshal(req.Params, &p); err != nil || len(p.PaymentHash) != 64 || len(p.Identity) > lnurl.MaxName || len(p.Domain) > lnurl.MaxDomain {
 			return nil, errors.New("bad request")
 		}
-		return s.Verify(ctx, p.PaymentHash, p.Identity)
+		// Edge names the address the request came in for; an invoice of
+		// another identity, on this domain or any other, is "unknown".
+		if p.Identity == "" || p.Domain == "" {
+			return nil, errors.New("unknown invoice")
+		}
+		return s.Verify(ctx, p.PaymentHash, p.Identity, p.Domain)
 	case "status":
 		_, err := s.NodeInfo(ctx)
 		return map[string]bool{"ok": err == nil}, nil

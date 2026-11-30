@@ -22,11 +22,6 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: httpx.LogLevel()}))
 	slog.SetDefault(log)
 
-	baseURL := strings.TrimRight(httpx.Env("BASE_URL", ""), "/")
-	relayURL := httpx.Env("RELAY_URL", "")
-	if relayURL == "" && baseURL != "" {
-		relayURL = "wss://" + strings.TrimPrefix(strings.TrimPrefix(baseURL, "https://"), "http://") + "/relay"
-	}
 	caFile, err := httpx.CAFile("/etc/lightning-identity/lnd-ca.pem")
 	if err != nil {
 		log.Error("LND CA", "err", err)
@@ -49,8 +44,8 @@ func main() {
 		EdgeUIDs:       httpx.EnvUIDs("EDGE_UIDS"),
 		LNDRestURL:     httpx.Env("LND_REST_URL", ""),
 		LNDCAFile:      caFile,
-		BaseURL:        baseURL,
-		RelayURL:       relayURL,
+		Domains:        splitList(httpx.Env("DOMAINS", "")),
+		LegacyDomain:   httpx.Env("LEGACY_DOMAIN", ""),
 		LocalRelayURL:  httpx.Env("LOCAL_RELAY_URL", "ws://127.0.0.1:8080/relay"),
 		DefaultRelays:  splitList(httpx.Env("DEFAULT_RELAYS", "")),
 		InvoiceExpiry:  time.Duration(httpx.EnvInt("INVOICE_EXPIRY_SECONDS", 900)) * time.Second,
@@ -110,7 +105,7 @@ func main() {
 		defer cancel()
 		_ = hs.Shutdown(c)
 	}()
-	log.Info("core: admin UI listening", "addr", hs.Addr, "domain", svc.Domain())
+	log.Info("core: admin UI listening", "addr", hs.Addr, "domains", svc.Domains())
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("admin server", "err", err)
 		os.Exit(1)
