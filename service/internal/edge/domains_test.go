@@ -212,6 +212,13 @@ func TestCallbackAndVerifyCarryTheDomain(t *testing.T) {
 	if err := json.Unmarshal(req.Params, &v); err != nil || req.Type != "verify_invoice" || v.Identity != "bob" || v.Domain != "a.example" {
 		t.Fatalf("core was not asked to check the unadvertised address: %s %s", req.Type, req.Params)
 	}
+	// Core is asked about names, though, not about whatever fits in a URL.
+	for _, name := range []string{strings.Repeat("a", 65), strings.Repeat("a", 9000), "al%20ice", "alice%40b.example", "al%2Fice", "%00"} {
+		if rec := td.as("a.example", "/lnurlp/"+name+"/verify/"+hash); rec.Code != 404 {
+			t.Errorf("verify for a name that cannot be one (%.20s): %d", name, rec.Code)
+		}
+		td.noCall(t, "a name that cannot be one")
+	}
 }
 
 // Invoice requests are budgeted per address: a flood at one alice leaves

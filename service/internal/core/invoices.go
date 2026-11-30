@@ -62,6 +62,7 @@ func (s *Service) CreateInvoice(ctx context.Context, p CreateInvoiceParams) (*st
 	address := id.Address()
 	inv := &store.Invoice{
 		IdentityID:   id.ID,
+		Address:      address,
 		ConnectionID: p.ConnectionID,
 		Source:       p.Source,
 		AmountMsat:   p.AmountMsat,
@@ -184,7 +185,14 @@ func (s *Service) bumpAddIndex(idx int64) error {
 }
 
 // Verify answers LUD-21 for a payment hash created by this service.
-// A disabled identity's existing invoices remain verifiable.
+//
+// An invoice is verified as the address it was issued for, which is the one
+// its verify URL names, and as no other. What became of the identity since
+// does not change that: a disabled identity's invoices remain verifiable,
+// and so do those of an identity that was moved to another domain, at the
+// address they were issued under. (A payer's wallet holds that URL and polls
+// it after paying; the operator's later edit must not turn a paid invoice
+// into an unknown one.) A deleted identity's invoices are unknown.
 func (s *Service) Verify(ctx context.Context, hash, identityName, domain string) (*lnurl.VerifyResponse, error) {
 	hash = strings.ToLower(hash)
 	inv, err := s.store.GetInvoice(hash)
@@ -193,7 +201,17 @@ func (s *Service) Verify(ctx context.Context, hash, identityName, domain string)
 	}
 	if identityName != "" {
 		id, err := s.store.GetIdentity(inv.IdentityID)
-		if err != nil || id.Name != strings.ToLower(identityName) || (domain != "" && id.Domain != strings.ToLower(domain)) {
+		if err != nil {
+			return nil, errors.New("unknown invoice")
+		}
+		// An invoice from before the address was recorded was issued for
+		// the address its identity had then; the identity's own is the
+		// nearest thing there is to that.
+		name, dom := id.Name, id.Domain
+		if at := strings.LastIndexByte(inv.Address, '@'); at > 0 {
+			name, dom = inv.Address[:at], inv.Address[at+1:]
+		}
+		if name != strings.ToLower(identityName) || (domain != "" && dom != strings.ToLower(domain)) {
 			return nil, errors.New("unknown invoice")
 		}
 	}

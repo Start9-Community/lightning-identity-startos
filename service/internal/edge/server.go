@@ -299,16 +299,23 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		httpx.LNURLError(w, http.StatusBadRequest, "bad payment hash")
 		return
 	}
+	// Whose invoice it is, core decides, not the document: the document
+	// lists the identities that take payments now, and an invoice outlives
+	// that (its identity may since have been disabled, or moved). What is
+	// settled here is which domain the request is for and that the name
+	// could be one, so that core is never asked about a string a stranger
+	// made up at any length.
 	doc := s.o.Identities.Doc()
 	domain := domainOf(doc, r)
-	if domain == "" {
+	name := strings.ToLower(r.PathValue("name"))
+	if domain == "" || !identity.ValidName(name) {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown invoice")
 		return
 	}
 	var res lnurl.VerifyResponse
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.o.Core.Call(ctx, "verify_invoice", map[string]string{"payment_hash": hash, "identity": strings.ToLower(r.PathValue("name")), "domain": domain}, &res); err != nil {
+	if err := s.o.Core.Call(ctx, "verify_invoice", map[string]string{"payment_hash": hash, "identity": name, "domain": domain}, &res); err != nil {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown invoice")
 		return
 	}

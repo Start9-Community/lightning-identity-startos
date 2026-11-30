@@ -111,8 +111,13 @@ const (
 
 // Invoice is one receivable this service created, keyed by payment hash.
 type Invoice struct {
-	PaymentHash     string    `json:"payment_hash"`
-	IdentityID      string    `json:"identity_id"`
+	PaymentHash string `json:"payment_hash"`
+	IdentityID  string `json:"identity_id"`
+	// Address is the identity's address (name@domain) when the invoice was
+	// issued, which is the address its LUD-21 verify URL names. It is
+	// recorded because the identity's own address can change afterwards.
+	// Empty on invoices from before it was recorded.
+	Address         string    `json:"address,omitempty"`
 	ConnectionID    string    `json:"connection_id,omitempty"`
 	Source          string    `json:"source"`
 	AmountMsat      int64     `json:"amount_msat"`

@@ -331,4 +331,62 @@ func TestTwoDomainsOneName(t *testing.T) {
 	if code := get(baseB+"/lnurlp/alice/verify/"+hashDisabled, nil); code != 404 {
 		t.Errorf("the disabled identity's invoice verifies on another domain: %d", code)
 	}
+
+	// ---- an invoice outlives its identity's move ----
+	// The payer's wallet holds the verify URL of the address it paid. Moving
+	// the identity afterwards changes where new payments go, not what that
+	// invoice was: it verifies where it was issued, and nowhere else.
+	var bobCB lnurl.CallbackResponse
+	if code := get(baseB+"/lnurlp/bob/callback?amount=6000", &bobCB); code != 200 {
+		t.Fatalf("bob@b.test callback: %d", code)
+	}
+	hashBob := strings.TrimPrefix(bobCB.Verify, baseB+"/lnurlp/bob/verify/")
+	bob, err := svc.Store().GetIdentityByAddress("bob", "b.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob.Domain = "a.test"
+	if err := svc.UpdateIdentity(bob); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "edge sees bob on a.test", 5*time.Second, func() bool {
+		d := ids.Doc()
+		return d.Find("a.test", "bob") != nil && d.Find("b.test", "bob") == nil
+	})
+	if code := get(baseB+"/.well-known/lnurlp/bob", nil); code != 404 {
+		t.Errorf("bob's old address still resolves: %d", code)
+	}
+	lnd.settle(hashBob)
+	waitFor(t, "the moved identity's invoice settles", 10*time.Second, func() bool {
+		inv, _ := svc.Store().GetInvoice(hashBob)
+		return inv != nil && inv.State == store.InvoiceSettled
+	})
+	v = lnurl.VerifyResponse{}
+	if code := get(bobCB.Verify, &v); code != 200 || !v.Settled {
+		t.Errorf("an invoice paid at bob@b.test cannot be verified there after bob moved: %d %+v", code, v)
+	}
+	if code := get(baseA+"/lnurlp/bob/verify/"+hashBob, nil); code != 404 {
+		t.Errorf("an invoice issued for bob@b.test verifies as bob@a.test: %d", code)
+	}
+	if b, _ := svc.Balance(bob.ID); b.Available != 6000 {
+		t.Errorf("the moved identity was not credited: %d", b.Available)
+	}
+
+	// An invoice from before the address was recorded on it is verified as
+	// its identity's address, which for an upgraded installation is the
+	// address it was issued for.
+	old, err := svc.Store().GetInvoice(hashB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Address = ""
+	if err := svc.Store().PutInvoice(old); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(baseB+"/lnurlp/alice/verify/"+hashB, nil); code != 200 {
+		t.Errorf("an invoice with no recorded address cannot be verified as its identity: %d", code)
+	}
+	if code := get(baseA+"/lnurlp/alice/verify/"+hashB, nil); code != 404 {
+		t.Errorf("an invoice with no recorded address verifies on another domain: %d", code)
+	}
 }
