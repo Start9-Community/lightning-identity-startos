@@ -31,7 +31,7 @@ Anything on a public domain gets probed by scanners looking for files such as `/
 
 ## Using the available features
 
-**Lightning Addresses and zaps.** Anyone can pay `name@yourdomain` from a Lightning wallet. Nostr clients zap it, and the receipt is published to the relays the zapper named, to any extra receipt relays you listed on the identity, and to this service's own relay. Each identity has its own minimum, maximum and comment length.
+**Lightning Addresses and zaps.** Anyone can pay `name@yourdomain` from a Lightning wallet. Nostr clients zap it, and the receipt is published to the relays the zapper named, to any extra receipt relays you listed on the identity, and to this service's own relay. Each identity has its own minimum, maximum and comment length. Disabling an identity stops new lookups and invoices; verification of invoices already issued still works.
 
 **NIP-05.** Put `name@yourdomain` in the NIP-05 field of your Nostr profile; clients verify it against this service. It returns no relay hint: this service's relay is not where your notes live, and nothing about it needs to appear in your profile.
 

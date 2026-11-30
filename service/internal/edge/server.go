@@ -299,19 +299,16 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		httpx.LNURLError(w, http.StatusBadRequest, "bad payment hash")
 		return
 	}
-	// The address is settled here, from the document, so that core is asked
-	// about an invoice of one identity and of no other: an invoice of the
-	// same name on another domain is "unknown" on this one.
 	doc := s.o.Identities.Doc()
-	e := doc.Find(domainOf(doc, r), r.PathValue("name"))
-	if e == nil {
+	domain := domainOf(doc, r)
+	if domain == "" {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown invoice")
 		return
 	}
 	var res lnurl.VerifyResponse
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.o.Core.Call(ctx, "verify_invoice", map[string]string{"payment_hash": hash, "identity": e.Name, "domain": e.Domain}, &res); err != nil {
+	if err := s.o.Core.Call(ctx, "verify_invoice", map[string]string{"payment_hash": hash, "identity": strings.ToLower(r.PathValue("name")), "domain": domain}, &res); err != nil {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown invoice")
 		return
 	}

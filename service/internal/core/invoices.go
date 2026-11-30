@@ -184,6 +184,7 @@ func (s *Service) bumpAddIndex(idx int64) error {
 }
 
 // Verify answers LUD-21 for a payment hash created by this service.
+// A disabled identity's existing invoices remain verifiable.
 func (s *Service) Verify(ctx context.Context, hash, identityName, domain string) (*lnurl.VerifyResponse, error) {
 	hash = strings.ToLower(hash)
 	inv, err := s.store.GetInvoice(hash)

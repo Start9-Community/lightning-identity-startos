@@ -630,6 +630,7 @@ const (
 // old) to the folder of the domain it was served on (dest, which is a
 // DomainDir path). It never merges and never deletes a file: if the domain
 // already has anything in its folder, both are left as they are.
+// A retained legacy site never replaces a subsequently removed site.
 func Migrate(old, dest string) (string, error) {
 	st, err := os.Lstat(old)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -640,6 +641,22 @@ func Migrate(old, dest string) (string, error) {
 	}
 	if !st.IsDir() {
 		return "", errors.New("the old site folder is not a folder")
+	}
+	done := old + ".migrated"
+	if _, err := os.Lstat(done); err == nil {
+		return MigratedKept, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	keep := func() (string, error) {
+		marker, err := os.OpenFile(done, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return "", err
+		}
+		if err := marker.Close(); err != nil {
+			return "", err
+		}
+		return MigratedKept, nil
 	}
 	entries, err := os.ReadDir(old)
 	if err != nil {
@@ -659,14 +676,14 @@ func Migrate(old, dest string) (string, error) {
 	}
 	if dst, err := os.Lstat(dest); err == nil {
 		if !dst.IsDir() {
-			return MigratedKept, nil
+			return keep()
 		}
 		have, err := os.ReadDir(dest)
 		if err != nil {
 			return "", err
 		}
 		if len(have) > 0 {
-			return MigratedKept, nil
+			return keep()
 		}
 		if err := os.Remove(dest); err != nil {
 			return "", err

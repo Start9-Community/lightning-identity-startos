@@ -215,6 +215,9 @@ func TestTwoDomainsOneName(t *testing.T) {
 	if code := get(baseA+"/lnurlp/alice/verify/"+hashB, nil); code != 404 {
 		t.Fatalf("alice@b.test's invoice can be asked about as alice@a.test: %d", code)
 	}
+	if code := get(baseA+"/lnurlp/bob/verify/"+hashA, nil); code != 404 {
+		t.Fatalf("alice@a.test's invoice can be asked about as bob@a.test: %d", code)
+	}
 
 	// ---- a payment credits the alice it was for ----
 	lnd.settle(hashA)
@@ -296,5 +299,36 @@ func TestTwoDomainsOneName(t *testing.T) {
 	}
 	if err := ask("verify_invoice", map[string]any{"payment_hash": hashA, "identity": "alice", "domain": "a.test"}); err != nil {
 		t.Errorf("verify_invoice for alice@a.test: %v", err)
+	}
+
+	hashDisabled, _ := pay(baseA, "alice@a.test", aliceA)
+	aliceA.Disabled = true
+	if err := svc.UpdateIdentity(aliceA); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "edge withdraws the disabled identity", 5*time.Second, func() bool {
+		return ids.Doc().Find("a.test", "alice") == nil
+	})
+	if code := get(baseA+"/.well-known/lnurlp/alice", nil); code != 404 {
+		t.Errorf("the disabled address still resolves: %d", code)
+	}
+	if code := get(baseA+"/lnurlp/alice/callback?amount=5000", nil); code != 404 {
+		t.Errorf("the disabled address still issues invoices: %d", code)
+	}
+	v = lnurl.VerifyResponse{}
+	if code := get(baseA+"/lnurlp/alice/verify/"+hashDisabled, &v); code != 200 || v.Settled {
+		t.Fatalf("the disabled identity's unpaid invoice cannot be verified: %d %+v", code, v)
+	}
+	lnd.settle(hashDisabled)
+	waitFor(t, "the disabled identity's invoice settles", 10*time.Second, func() bool {
+		inv, _ := svc.Store().GetInvoice(hashDisabled)
+		return inv != nil && inv.State == store.InvoiceSettled
+	})
+	v = lnurl.VerifyResponse{}
+	if code := get(baseA+"/lnurlp/alice/verify/"+hashDisabled, &v); code != 200 || !v.Settled || v.Preimage == nil {
+		t.Errorf("the disabled identity's settled invoice cannot be verified: %d %+v", code, v)
+	}
+	if code := get(baseB+"/lnurlp/alice/verify/"+hashDisabled, nil); code != 404 {
+		t.Errorf("the disabled identity's invoice verifies on another domain: %d", code)
 	}
 }

@@ -204,10 +204,14 @@ func TestCallbackAndVerifyCarryTheDomain(t *testing.T) {
 			td.noCall(t, "host "+host+" "+path)
 		}
 	}
-	if rec := td.as("a.example", "/lnurlp/bob/verify/"+hash); rec.Code != 404 {
-		t.Errorf("bob's invoices can be asked about on a.example: %d", rec.Code)
+	if rec := td.as("a.example", "/lnurlp/bob/verify/"+hash); rec.Code != 200 {
+		t.Fatalf("verification without an advertised identity: %d", rec.Code)
 	}
-	td.noCall(t, "bob on a.example")
+	req = <-td.asked
+	v.Identity, v.Domain = "", ""
+	if err := json.Unmarshal(req.Params, &v); err != nil || req.Type != "verify_invoice" || v.Identity != "bob" || v.Domain != "a.example" {
+		t.Fatalf("core was not asked to check the unadvertised address: %s %s", req.Type, req.Params)
+	}
 }
 
 // Invoice requests are budgeted per address: a flood at one alice leaves
