@@ -372,9 +372,9 @@ func TestTwoDomainsOneName(t *testing.T) {
 		t.Errorf("the moved identity was not credited: %d", b.Available)
 	}
 
-	// An invoice from before the address was recorded on it is verified as
-	// its identity's address, which for an upgraded installation is the
-	// address it was issued for.
+	// An invoice that has no address recorded (which the pass at start
+	// leaves only where there was none to record) is verified as its
+	// identity's address and no other.
 	old, err := svc.Store().GetInvoice(hashB)
 	if err != nil {
 		t.Fatal(err)

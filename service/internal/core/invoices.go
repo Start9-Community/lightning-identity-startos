@@ -204,9 +204,10 @@ func (s *Service) Verify(ctx context.Context, hash, identityName, domain string)
 		if err != nil {
 			return nil, errors.New("unknown invoice")
 		}
-		// An invoice from before the address was recorded was issued for
-		// the address its identity had then; the identity's own is the
-		// nearest thing there is to that.
+		// Every invoice has its address: new ones from CreateInvoice, and
+		// those from before addresses were recorded from the pass at start
+		// (store.AssignInvoiceAddresses). The identity's own address is
+		// only the net under that, for an invoice that still has none.
 		name, dom := id.Name, id.Domain
 		if at := strings.LastIndexByte(inv.Address, '@'); at > 0 {
 			name, dom = inv.Address[:at], inv.Address[at+1:]

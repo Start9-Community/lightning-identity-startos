@@ -330,6 +330,8 @@ func (s *Store) ListConnections(identityID string) ([]*Connection, error) {
 	return out, err
 }
 
+// ---- invoices ----
+
 func invIndexKey(identityID string, created time.Time, hash string) []byte {
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], ^uint64(created.UnixNano())) // newest first
@@ -340,8 +342,16 @@ func invIndexKey(identityID string, created time.Time, hash string) []byte {
 	return append(k, hash...)
 }
 
-// AssignInvoiceAddresses records missing addresses before identities can move.
-// Deleted identities and identities without a domain leave their invoices unchanged.
+// AssignInvoiceAddresses records the address of every invoice that has none,
+// from its identity, and is called at start, before any identity can be
+// moved. An invoice issued before addresses were recorded was issued for the
+// address its identity has at the first start afterwards, and only then: once
+// the identity moves, nothing else says what that address was. An address
+// that is recorded is never changed, so later starts do nothing to it.
+// Deleted identities and identities without a domain leave their invoices
+// unchanged.
+//
+// It reads every invoice, as OpenInvoices does on each reconcile.
 func (s *Store) AssignInvoiceAddresses() error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		invoices := tx.Bucket(bInvoices)
