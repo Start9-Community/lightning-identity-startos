@@ -104,7 +104,7 @@ func TestEndToEnd(t *testing.T) {
 	svc, err := core.New(core.Config{
 		DataDir: filepath.Join(dir, "core"), CredentialsDir: credDir, IdentitiesDir: identDir,
 		GuardSocket: filepath.Join(sockDir, "g.sock"), EdgeSocket: filepath.Join(sockDir, "e.sock"), EdgeUIDs: []uint32{me},
-		LNDRestURL: lnd.srv.URL, LNDCAFile: lnd.caFile, BaseURL: baseURL, RelayURL: localRelay, LocalRelayURL: localRelay,
+		LNDRestURL: lnd.srv.URL, LNDCAFile: lnd.caFile, Domains: []string{baseURL}, LocalRelayURL: localRelay,
 		InvoiceExpiry: 10 * time.Minute, Log: logger,
 	})
 	if err != nil {
@@ -138,11 +138,11 @@ func TestEndToEnd(t *testing.T) {
 	if err := httpx.RestrictOutbound(svc.TrustedDial); err != nil {
 		t.Fatal(err)
 	}
-	alice, err := svc.NewIdentity("alice", "Alice", userPK, true, 1000, 1_000_000_000, 100, nil, "")
+	alice, err := svc.NewIdentity(svc.Domains()[0], "alice", "Alice", userPK, true, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "edge sees alice", 5*time.Second, func() bool { return ids.Doc().Find("alice") != nil })
+	waitFor(t, "edge sees alice", 5*time.Second, func() bool { return ids.Doc().Find("127.0.0.1", "alice") != nil })
 
 	// ---- LNURL document + zap callback ----
 	res, err := http.Get(baseURL + "/.well-known/lnurlp/alice")

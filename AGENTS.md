@@ -37,6 +37,16 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   over; `TestIcon` fails while they differ.
 - `internal/site` turns an uploaded zip into public files. Every rule there has a test that
   fails when the rule is removed; keep it that way, and never let an archive be written
-  into `site/` itself.
+  under `sites/` itself. A site is one domain's (`sites/<domain>/`); the domain is checked
+  to be a DNS name in Go (`site.DomainDir`) before it is a path segment, whatever the
+  package code already checked.
+- An identity is on exactly one domain, and its address (`name@domain`) is its key
+  everywhere: the store's name index, edge's lookups and limiter, both edge→core request
+  types, log lines. Never look an identity up by name alone, and never build a URL or an
+  address for an identity from anything but its own domain: use `Identity.Address()`,
+  `Entry.BaseURL`, `Service.RelayOn(id.Domain)`. No domain is primary and none is a
+  default: `NewIdentity` takes the domain, and the Admin UI asks for it. The stored
+  `primaryUrl` and `LEGACY_DOMAIN` exist only to place identities and a site from before
+  this; do not give them a second use. `docs/design.md` § 16 has the rules and the reasons.
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

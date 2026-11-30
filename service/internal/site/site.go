@@ -1,5 +1,6 @@
-// Package site installs and removes the optional static site that edge
-// serves at the root of the public domain.
+// Package site installs and removes the optional static sites that edge
+// serves at the root of each public domain: one folder per domain, named
+// after it (DomainDir).
 //
 // The operator uploads one zip archive through a StartOS action. This
 // package is what turns that archive into files, and it treats the archive
@@ -27,6 +28,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 )
 
 // Limits. The archive's own size is bounded by StartOS when it is uploaded
@@ -545,7 +548,8 @@ func mergeInto(incoming, dest string) error {
 }
 
 // Remove empties the site folder, work folders included, and returns how
-// many files it removed. The folder itself stays: it is a mount point.
+// many files it removed. The folder itself stays; whoever asked decides
+// whether an empty folder is worth keeping.
 func Remove(dest string) (int, error) {
 	entries, err := os.ReadDir(dest)
 	if err != nil {
@@ -572,4 +576,110 @@ func Remove(dest string) (int, error) {
 func Present(dir string) bool {
 	st, err := os.Stat(filepath.Join(dir, indexFile))
 	return err == nil && st.Mode().IsRegular()
+}
+
+// ---- one site per domain ----
+
+// ErrNoDomainFolder is DomainDir's answer for a domain that has no folder,
+// when it was not asked to make one.
+var ErrNoDomainFolder = errors.New("this domain has no site folder")
+
+// DomainDir is the site folder of one domain: sites/<domain>. The domain
+// becomes a path segment here, so it has to be a lowercase DNS name (which
+// has no slash, no ".." and no leading dot), and what is at that path has to
+// be a real folder: a link there would send an install, which runs as root,
+// wherever it points. With create, a missing folder is made.
+func DomainDir(sites, domain string, create bool) (string, error) {
+	if !identity.ValidDomain(domain) {
+		return "", fmt.Errorf("%q is not a domain name", domain)
+	}
+	if st, err := os.Stat(sites); err != nil || !st.IsDir() {
+		return "", errors.New("the sites folder is missing")
+	}
+	dir := filepath.Join(sites, domain)
+	st, err := os.Lstat(dir)
+	switch {
+	case err == nil && st.IsDir():
+		return dir, nil
+	case err == nil:
+		return "", fmt.Errorf("%q in the sites folder is not a folder", domain)
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", err
+	case !create:
+		return "", ErrNoDomainFolder
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return "", fmt.Errorf("make the site folder: %w", err)
+	}
+	// Whatever the umask: edge reads this as another user.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// Migration outcomes.
+const (
+	MigratedNothing = "nothing" // there was no old site folder
+	MigratedEmpty   = "empty"   // the old folder held no site and was removed
+	MigratedMoved   = "moved"   // the old site is now the domain's site
+	MigratedKept    = "kept"    // the domain already has a site; the old folder was left alone
+)
+
+// Migrate moves the site from before sites were per domain (one folder,
+// old) to the folder of the domain it was served on (dest, which is a
+// DomainDir path). It never merges and never deletes a file: if the domain
+// already has anything in its folder, both are left as they are.
+func Migrate(old, dest string) (string, error) {
+	st, err := os.Lstat(old)
+	if errors.Is(err, fs.ErrNotExist) {
+		return MigratedNothing, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", errors.New("the old site folder is not a folder")
+	}
+	entries, err := os.ReadDir(old)
+	if err != nil {
+		return "", err
+	}
+	content := 0
+	for _, e := range entries {
+		if e.Name() != incomingDir && e.Name() != outgoingDir {
+			content++
+		}
+	}
+	if content == 0 {
+		if err := os.RemoveAll(old); err != nil {
+			return "", err
+		}
+		return MigratedEmpty, nil
+	}
+	if dst, err := os.Lstat(dest); err == nil {
+		if !dst.IsDir() {
+			return MigratedKept, nil
+		}
+		have, err := os.ReadDir(dest)
+		if err != nil {
+			return "", err
+		}
+		if len(have) > 0 {
+			return MigratedKept, nil
+		}
+		if err := os.Remove(dest); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	// Half-finished installs do not move with the site.
+	_ = os.RemoveAll(filepath.Join(old, incomingDir))
+	_ = os.RemoveAll(filepath.Join(old, outgoingDir))
+	if err := os.Rename(old, dest); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(dest, 0o755)
+	return MigratedMoved, nil
 }

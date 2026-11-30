@@ -2,26 +2,36 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/site"
 )
 
-// siteCommand is `edge site install|remove`: the one-off that the Upload
-// Site and Remove Site actions run in a throwaway container. It is in this
-// binary because edge is the process with nothing to protect: it links no
-// credential code and the container it runs in mounts only the upload and
-// site folders. It prints a JSON report on stdout, or one sentence saying
-// what was wrong on stderr and exits 1.
+// siteCommand is `edge site install|remove|migrate`: the one-offs that the
+// Upload Site and Remove Site actions run in a throwaway container, and the
+// move of a site from before sites were per domain, which the volume
+// preparation runs at start. It is in this binary because edge is the
+// process with nothing to protect: it links no credential code and the
+// container it runs in mounts only the upload and sites folders. It prints
+// a JSON report on stdout, or one sentence saying what was wrong on stderr
+// and exits 1.
 func siteCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: edge site install|remove ...")
+		fmt.Fprintln(os.Stderr, "usage: edge site install|remove|migrate ...")
 		return 2
 	}
 	fl := flag.NewFlagSet("edge site "+args[0], flag.ContinueOnError)
-	dest := fl.String("dest", "/site", "the site folder")
+	sites := fl.String("sites", "/sites", "the folder that holds one site folder per domain")
+	domain := fl.String("domain", "", "the domain whose site this is")
+	fail := func(err error) int {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	switch args[0] {
 	case "install":
 		archive := fl.String("archive", "", "the uploaded zip")
@@ -32,10 +42,13 @@ func siteCommand(args []string) int {
 		if err := fl.Parse(args[1:]); err != nil {
 			return 2
 		}
-		rep, err := site.Install(*archive, *dest, site.Options{Keep: *keep, MaxArchive: *maxArchive, MaxBytes: *maxBytes, MaxFiles: *maxFiles})
+		dest, err := site.DomainDir(*sites, *domain, true)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return fail(err)
+		}
+		rep, err := site.Install(*archive, dest, site.Options{Keep: *keep, MaxArchive: *maxArchive, MaxBytes: *maxBytes, MaxFiles: *maxFiles})
+		if err != nil {
+			return fail(err)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(rep)
 		return 0
@@ -43,12 +56,35 @@ func siteCommand(args []string) int {
 		if err := fl.Parse(args[1:]); err != nil {
 			return 2
 		}
-		removed, err := site.Remove(*dest)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+		removed := 0
+		dest, err := site.DomainDir(*sites, *domain, false)
+		switch {
+		case errors.Is(err, site.ErrNoDomainFolder):
+		case err != nil:
+			return fail(err)
+		default:
+			if removed, err = site.Remove(dest); err != nil {
+				return fail(err)
+			}
+			// The folder goes too: a domain without a site has none, and
+			// one that has left the service leaves nothing behind.
+			_ = os.Remove(dest)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]int{"removed": removed})
+		return 0
+	case "migrate":
+		from := fl.String("from", "", "the site folder from before sites were per domain")
+		if err := fl.Parse(args[1:]); err != nil {
+			return 2
+		}
+		if !identity.ValidDomain(*domain) {
+			return fail(fmt.Errorf("%q is not a domain name", *domain))
+		}
+		did, err := site.Migrate(*from, filepath.Join(*sites, *domain))
+		if err != nil {
+			return fail(err)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"site": did, "domain": *domain})
 		return 0
 	}
 	fmt.Fprintf(os.Stderr, "edge site: unknown command %q\n", args[0])

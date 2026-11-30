@@ -21,7 +21,7 @@ func TestPagesRender(t *testing.T) {
 	dir := t.TempDir()
 	svc, err := core.New(core.Config{DataDir: filepath.Join(dir, "core"), CredentialsDir: filepath.Join(dir, "cred"), IdentitiesDir: filepath.Join(dir, "ids"),
 		GuardSocket: filepath.Join(dir, "g.sock"), EdgeSocket: filepath.Join(dir, "e.sock"), LNDRestURL: "https://127.0.0.1:1", LNDCAFile: filepath.Join(dir, "missing.pem"),
-		BaseURL: "https://pay.example", RelayURL: "wss://pay.example/relay", Log: slog.Default()})
+		Domains: []string{"https://pay.example"}, Log: slog.Default()})
 	if err != nil {
 		t.Fatal(err)
 	}

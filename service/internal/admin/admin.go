@@ -408,7 +408,7 @@ func (s *Server) render(w http.ResponseWriter, name string, data map[string]any)
 	if data == nil {
 		data = map[string]any{}
 	}
-	data["Domain"] = s.o.Core.Domain()
+	data["Domains"] = s.o.Core.Domains()
 	var buf bytes.Buffer
 	if err := s.tmpl.ExecuteTemplate(&buf, name, data); err != nil {
 		s.o.Log.Error("render", "template", name, "err", err)
@@ -441,7 +441,8 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		"TotalMsat":   total,
 		"Guard":       guard,
 		"GuardErr":    errString(gerr),
-		"Problems":    problems(guard, gerr, info, ierr),
+		"Problems":    append(problems(guard, gerr, info, ierr), s.strandedIdentities(ids)...),
+		"Stranded":    s.strandedSet(ids),
 		"Config":      s.o.Core.Config(),
 		"Flash":       s.takeFlash(r),
 		"Sending":     s.o.Core.SendingEnabled(),
@@ -449,6 +450,69 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		"Liquidity":   newLiquidityView(guard, total),
 	}
 	s.render(w, "dashboard.html", data)
+}
+
+// stranded reports whether an identity is on a domain this service does not
+// answer for (any more): its address resolves nowhere until the domain is
+// back on the Public interface or the identity is moved.
+func (s *Server) stranded(id *store.Identity) bool {
+	return id.Domain != "" && !s.o.Core.ServesDomain(id.Domain)
+}
+
+// strandedSet is the ids of the stranded identities, for the list.
+func (s *Server) strandedSet(ids []*store.Identity) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range ids {
+		if s.stranded(id) {
+			out[id.ID] = true
+		}
+	}
+	return out
+}
+
+// strandedIdentities is one "Needs attention" line per domain that has
+// identities and is not served.
+func (s *Server) strandedIdentities(ids []*store.Identity) []string {
+	count := map[string]int{}
+	var order []string
+	for _, id := range ids {
+		if s.stranded(id) {
+			if count[id.Domain] == 0 {
+				order = append(order, id.Domain)
+			}
+			count[id.Domain]++
+		}
+	}
+	var out []string
+	for _, d := range order {
+		n := "identities are"
+		if count[d] == 1 {
+			n = "identity is"
+		}
+		out = append(out, fmt.Sprintf("%d %s on %s, which is not a domain of this service: those addresses do not resolve. Add the domain back to the Public interface in StartOS, or move them to another domain.", count[d], n, d))
+	}
+	return out
+}
+
+// onlyDomain is the domain a new identity is put on when nothing was chosen:
+// the service's one domain, when it has exactly one. With several there is
+// no default, since an identity put on the wrong domain has the wrong
+// address, and the form asks.
+func (s *Server) onlyDomain() string {
+	if d := s.o.Core.Domains(); len(d) == 1 {
+		return d[0]
+	}
+	return ""
+}
+
+// domainChoices is what the identity form's domain select offers: every
+// served domain, and the identity's own if it is on one that is not.
+func (s *Server) domainChoices(id *store.Identity) []string {
+	out := s.o.Core.Domains()
+	if id != nil && s.stranded(id) {
+		out = append(out, id.Domain)
+	}
+	return out
 }
 
 // system is where the plumbing is shown: the node, the guard and the
@@ -459,15 +523,27 @@ func (s *Server) system(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	guard, gerr := s.o.Core.GuardStatus(ctx)
 	info, ierr := s.o.Core.NodeInfo(ctx)
+	var endpoints []endpointView
+	for _, d := range s.o.Core.Domains() {
+		endpoints = append(endpoints, endpointView{Domain: d, BaseURL: s.o.Core.BaseURLOn(d), RelayURL: s.o.Core.RelayOn(d)})
+	}
 	s.render(w, "system.html", map[string]any{
-		"OnSystem": true,
-		"Sys":      newSystemView(guard),
-		"GuardErr": errString(gerr),
-		"Node":     info,
-		"NodeErr":  errString(ierr),
-		"Config":   s.o.Core.Config(),
-		"Flash":    s.takeFlash(r),
+		"Endpoints": endpoints,
+		"OnSystem":  true,
+		"Sys":       newSystemView(guard),
+		"GuardErr":  errString(gerr),
+		"Node":      info,
+		"NodeErr":   errString(ierr),
+		"Config":    s.o.Core.Config(),
+		"Flash":     s.takeFlash(r),
 	})
+}
+
+// endpointView is one served domain as the System page shows it.
+type endpointView struct {
+	Domain   string
+	BaseURL  string
+	RelayURL string
 }
 
 // credentialView is one baked credential as the System page shows it.
@@ -576,11 +652,16 @@ func errString(err error) string {
 }
 
 func (s *Server) identityNew(w http.ResponseWriter, r *http.Request) {
-	s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "Identity": &store.Identity{MinSendableMsat: 1000, MaxSendableMsat: 1_000_000_000, CommentAllowed: 255, NIP05Enabled: true}})
+	s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "DomainChoices": s.domainChoices(nil), "Identity": &store.Identity{Domain: s.onlyDomain(), MinSendableMsat: 1000, MaxSendableMsat: 1_000_000_000, CommentAllowed: 255, NIP05Enabled: true}})
 }
 
 func parseIdentityForm(r *http.Request, id *store.Identity) error {
 	id.Name = strings.ToLower(strings.TrimSpace(r.FormValue("name")))
+	// The form always sends the domain; a request without one leaves the
+	// identity where it is.
+	if d := strings.ToLower(strings.TrimSpace(r.FormValue("domain"))); d != "" {
+		id.Domain = d
+	}
 	id.DisplayName = strings.TrimSpace(r.FormValue("display_name"))
 	pk := strings.ToLower(strings.TrimSpace(r.FormValue("user_pubkey")))
 	if strings.HasPrefix(pk, "npub1") {
@@ -611,14 +692,14 @@ func parseIdentityForm(r *http.Request, id *store.Identity) error {
 }
 
 func (s *Server) identityCreate(w http.ResponseWriter, r *http.Request) {
-	var tmp store.Identity
+	tmp := store.Identity{Domain: s.onlyDomain()}
 	if err := parseIdentityForm(r, &tmp); err != nil {
-		s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "Identity": &tmp, "Error": err.Error()})
+		s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "DomainChoices": s.domainChoices(nil), "Identity": &tmp, "Error": err.Error()})
 		return
 	}
-	id, err := s.o.Core.NewIdentity(tmp.Name, tmp.DisplayName, tmp.UserPubkey, tmp.NIP05Enabled, tmp.MinSendableMsat, tmp.MaxSendableMsat, tmp.CommentAllowed, tmp.Relays, tmp.NWCRelay)
+	id, err := s.o.Core.NewIdentity(tmp.Domain, tmp.Name, tmp.DisplayName, tmp.UserPubkey, tmp.NIP05Enabled, tmp.MinSendableMsat, tmp.MaxSendableMsat, tmp.CommentAllowed, tmp.Relays, tmp.NWCRelay)
 	if err != nil {
-		s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "Identity": &tmp, "Error": err.Error()})
+		s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "DomainChoices": s.domainChoices(nil), "Identity": &tmp, "Error": err.Error()})
 		return
 	}
 	http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
@@ -636,17 +717,20 @@ func (s *Server) identityPage(w http.ResponseWriter, r *http.Request) {
 	adjs, _ := s.o.Core.Store().ListAdjustments(id.ID, 0, 25)
 	bal, _ := s.o.Core.Balance(id.ID)
 	s.render(w, "identity.html", map[string]any{
-		"Identity":    id,
-		"Connections": conns,
-		"Invoices":    invs,
-		"Payments":    pays,
-		"Adjustments": adjs,
-		"Balance":     bal,
-		"Address":     id.Name + "@" + s.o.Core.Domain(),
-		"Flash":       s.takeFlash(r),
-		"Methods":     nwc.ReadMethods,
-		"Sending":     s.o.Core.SendingEnabled(),
-		"Config":      s.o.Core.Config(),
+		"Identity":      id,
+		"Connections":   conns,
+		"Invoices":      invs,
+		"Payments":      pays,
+		"Adjustments":   adjs,
+		"Balance":       bal,
+		"Address":       id.Address(),
+		"Stranded":      s.stranded(id),
+		"BaseURL":       s.o.Core.BaseURLOn(id.Domain),
+		"DomainChoices": s.domainChoices(id),
+		"Flash":         s.takeFlash(r),
+		"Methods":       nwc.ReadMethods,
+		"Sending":       s.o.Core.SendingEnabled(),
+		"Config":        s.o.Core.Config(),
 	})
 }
 
@@ -656,12 +740,19 @@ func (s *Server) identityUpdate(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := parseIdentityForm(r, id); err == nil {
+	// One err for both steps. (This used to declare a second one inside the
+	// if, so a refused change was reported as "Saved".)
+	was := id.Address()
+	err = parseIdentityForm(r, id)
+	if err == nil {
 		err = s.o.Core.UpdateIdentity(id)
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		s.setFlash(r, flash{Title: "Not saved", Message: err.Error(), Error: true})
-	} else {
+	case id.Address() != was:
+		s.setFlash(r, flash{Title: "Moved to " + id.Address(), Message: was + " no longer resolves. Apps already connected keep working while the old domain still points at this service; new connection strings name the new one."})
+	default:
 		s.setFlash(r, flash{Title: "Saved", Message: "Identity updated."})
 	}
 	http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
@@ -738,8 +829,13 @@ func (s *Server) connectionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	relayURL := s.o.Core.NWCRelayFor(id)
+	if id.NWCRelay == "" && s.stranded(id) {
+		s.setFlash(r, flash{Title: "No relay to connect through", Message: id.Domain + " is not a domain of this service, so an app could not reach the relay a connection string would name. Add the domain back to the Public interface in StartOS, move this identity to another domain, or give it its own NWC relay.", Error: true})
+		http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
+		return
+	}
 	if relayURL == "" {
-		s.setFlash(r, flash{Title: "No relay URL", Message: "Set the primary domain first (or give this identity its own NWC relay); the connection string needs the relay address.", Error: true})
+		s.setFlash(r, flash{Title: "No relay URL", Message: "This identity has no domain yet. Choose one under Settings below (or give the identity its own NWC relay); the connection string needs the relay address.", Error: true})
 		http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
 		return
 	}
@@ -788,7 +884,7 @@ func (s *Server) connectionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.o.Core.PublishIdentities()
-	uri := nwc.ConnectionURI(id.NWCPubkey, clientSK, relayURL, id.Name+"@"+s.o.Core.Domain())
+	uri := nwc.ConnectionURI(id.NWCPubkey, clientSK, relayURL, id.Address())
 	png, _ := qrcode.Encode(uri, qrcode.Medium, 256)
 	s.setFlash(r, flash{
 		Title:   "Connection created: " + label,

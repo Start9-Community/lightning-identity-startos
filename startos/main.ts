@@ -5,9 +5,9 @@ import {
   gRPCPort as lndGrpcPort,
   restPort as lndRestPort,
 } from 'lnd-startos/startos/interfaces'
+import { hostOf, publicDomains } from './domains'
 import { storeJson } from './fileModels/store.json'
 import { i18n } from './i18n'
-import { primaryUrl } from './primaryUrl'
 import { sdk } from './sdk'
 import { adminPort, paths, publicPort, uids } from './utils'
 
@@ -22,7 +22,15 @@ export const main = sdk.setupMain(async ({ effects }) => {
   console.info(i18n('Starting Lightning Identity!'))
 
   // ---- inputs that restart the service when they change ----
-  const baseUrl = await primaryUrl.bestUsable(effects).const()
+  // Every domain of the Public interface is served; an identity lives on
+  // one of them. Adding or removing a domain restarts the service.
+  const domains = await publicDomains(effects).const()
+  // The one domain of an installation from before that, whether or not it
+  // is still on the interface: where its identities and its site belong.
+  // Nothing writes this any more, so it never changes.
+  const legacyDomain = hostOf(
+    await storeJson.read((s) => s.primaryUrl).const(effects),
+  )
   const adminPasswordHash = await storeJson
     .read((s) => s.adminPasswordHash)
     .const(effects)
@@ -56,9 +64,6 @@ export const main = sdk.setupMain(async ({ effects }) => {
   // LND pin it. It travels as an env var so it never lands on a volume.
   const rootCa = await sdk.getRootCa(effects)
 
-  const domain = baseUrl ? new URL(baseUrl).hostname : ''
-  const relayUrl = domain ? `wss://${domain}/relay` : ''
-
   // ---- mounts ----
   const vol = (subpath: string, mountpoint: string, readonly: boolean) =>
     ({ volumeId: 'main', subpath, mountpoint, readonly }) as const
@@ -70,7 +75,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
       .mountVolume(vol('edge', '/edge', false))
       .mountVolume(vol('identities', '/identities', true))
       .mountVolume(vol('run/core', paths.coreRunDir, false))
-      .mountVolume(vol('site', '/site', true)),
+      .mountVolume(vol('sites', '/sites', true)),
     'edge',
   )
   const coreSub = sdk.SubContainer.of(
@@ -131,6 +136,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
             EDGE_UID: String(uids.edge),
             CORE_UID: String(uids.core),
             GUARD_UID: String(uids.guard),
+            // Where a site from before sites were per domain belongs.
+            ...(legacyDomain && { LEGACY_DOMAIN: legacyDomain }),
           },
         },
         requires: [],
@@ -195,7 +202,10 @@ export const main = sdk.setupMain(async ({ effects }) => {
             EDGE_UIDS: String(uids.edge),
             ADMIN_LISTEN: `:${adminPort}`,
             LOCAL_RELAY_URL: `ws://127.0.0.1:${publicPort}/relay`,
-            ...(baseUrl && { BASE_URL: baseUrl, RELAY_URL: relayUrl }),
+            ...(domains.length > 0 && {
+              DOMAINS: domains.map((d) => d.url).join(','),
+            }),
+            ...(legacyDomain && { LEGACY_DOMAIN: legacyDomain }),
             ...(adminPasswordHash && {
               ADMIN_PASSWORD_HASH: adminPasswordHash,
             }),
@@ -223,7 +233,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
             EDGE_DATA: '/edge',
             IDENTITIES_DIR: '/identities',
             CORE_SOCKET: paths.edgeSocket,
-            SITE_DIR: '/site',
+            SITES_DIR: '/sites',
           },
         },
         ready: {
@@ -237,6 +247,30 @@ export const main = sdk.setupMain(async ({ effects }) => {
             }),
         },
         requires: ['core'],
+      })
+      // Not a daemon: what the operator has to do next when there is no
+      // domain yet. The service runs without one (the Admin UI has to, to
+      // be set up), but no address resolves and no identity can be added,
+      // and this is the place in StartOS that says so. The list is read
+      // above with `.const()`, so the answer here is always current.
+      .addHealthCheck('domains', {
+        ready: {
+          display: i18n('Public domains'),
+          fn: () =>
+            domains.length > 0
+              ? {
+                  result: 'success',
+                  message: domains.map((d) => d.domain).join(', '),
+                }
+              : {
+                  result: 'loading',
+                  waiting: true,
+                  message: i18n(
+                    'Add a public domain to the Public interface. Until then no Lightning Address, NIP-05 name or wallet connection can resolve.',
+                  ),
+                },
+        },
+        requires: [],
       })
   )
 })

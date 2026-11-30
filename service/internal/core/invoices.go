@@ -26,7 +26,8 @@ const (
 // CreateInvoiceParams is the one internet-originating request core serves,
 // after edge validated it and before core validates it again.
 type CreateInvoiceParams struct {
-	Identity     string
+	Identity     string // the name, and
+	Domain       string // the domain it is on: together, the address
 	AmountMsat   int64
 	Comment      string
 	PayerData    string
@@ -43,12 +44,12 @@ type CreateInvoiceParams struct {
 
 // CreateInvoice re-validates and creates an invoice on LND.
 func (s *Service) CreateInvoice(ctx context.Context, p CreateInvoiceParams) (*store.Invoice, error) {
-	id, err := s.store.GetIdentityByName(p.Identity)
+	if p.Domain == "" {
+		return nil, errors.New("no public domain is configured for this service")
+	}
+	id, err := s.store.GetIdentityByAddress(p.Identity, p.Domain)
 	if err != nil || id.Disabled {
 		return nil, errors.New("unknown address")
-	}
-	if s.Domain() == "" {
-		return nil, errors.New("no public domain is configured for this service")
 	}
 	min, max := lnurl.ClampBounds(id.MinSendableMsat, id.MaxSendableMsat)
 	if p.AmountMsat < min || p.AmountMsat > max {
@@ -58,7 +59,7 @@ func (s *Service) CreateInvoice(ctx context.Context, p CreateInvoiceParams) (*st
 		return nil, err
 	}
 
-	address := id.Name + "@" + s.Domain()
+	address := id.Address()
 	inv := &store.Invoice{
 		IdentityID:   id.ID,
 		ConnectionID: p.ConnectionID,
@@ -135,7 +136,7 @@ func (s *Service) CreateInvoice(ctx context.Context, p CreateInvoiceParams) (*st
 	res, err := cli.AddInvoice(ctx, req)
 	if err != nil {
 		s.forgetNode()
-		s.log.Warn("AddInvoice failed", "identity", id.Name, "err", err)
+		s.log.Warn("AddInvoice failed", "identity", id.Address(), "err", err)
 		return nil, errors.New("the node could not create an invoice")
 	}
 	inv.PaymentHash = res.RHash.Hex()
@@ -146,7 +147,7 @@ func (s *Service) CreateInvoice(ctx context.Context, p CreateInvoiceParams) (*st
 	if err := s.bumpAddIndex(int64(res.AddIndex)); err != nil {
 		s.log.Warn("meta", "err", err)
 	}
-	s.log.Info("invoice created", "identity", id.Name, "msat", p.AmountMsat, "source", inv.Source, "hash", inv.PaymentHash)
+	s.log.Info("invoice created", "identity", id.Address(), "msat", p.AmountMsat, "source", inv.Source, "hash", inv.PaymentHash)
 	return inv, nil
 }
 
@@ -183,7 +184,7 @@ func (s *Service) bumpAddIndex(idx int64) error {
 }
 
 // Verify answers LUD-21 for a payment hash created by this service.
-func (s *Service) Verify(ctx context.Context, hash, identityName string) (*lnurl.VerifyResponse, error) {
+func (s *Service) Verify(ctx context.Context, hash, identityName, domain string) (*lnurl.VerifyResponse, error) {
 	hash = strings.ToLower(hash)
 	inv, err := s.store.GetInvoice(hash)
 	if err != nil {
@@ -191,7 +192,7 @@ func (s *Service) Verify(ctx context.Context, hash, identityName string) (*lnurl
 	}
 	if identityName != "" {
 		id, err := s.store.GetIdentity(inv.IdentityID)
-		if err != nil || id.Name != strings.ToLower(identityName) {
+		if err != nil || id.Name != strings.ToLower(identityName) || (domain != "" && id.Domain != strings.ToLower(domain)) {
 			return nil, errors.New("unknown invoice")
 		}
 	}

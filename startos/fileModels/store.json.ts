@@ -2,7 +2,12 @@ import { FileHelper, z } from '@start9labs/start-sdk'
 import { sdk } from '../sdk'
 
 const shape = z.looseObject({
-  /** The public URL chosen with Set Primary Domain (https://<domain>). */
+  /**
+   * Legacy, read and never written: the URL the Set Primary Domain action
+   * stored (https://<domain>) while the service had one domain. It says
+   * which domain identities and the site from that time belong to, which
+   * is used once, at the first start of a release with per-identity domains.
+   */
   primaryUrl: z.string().optional().catch(undefined),
   /** scrypt hash of the admin password; the password itself is never stored. */
   adminPasswordHash: z.string().optional().catch(undefined),

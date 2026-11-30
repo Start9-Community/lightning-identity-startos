@@ -148,8 +148,12 @@ func TestPerClientLimit(t *testing.T) {
 // path from it.
 func TestSiteFollowsTheFolder(t *testing.T) {
 	s, _, _ := testServer(t)
-	dir := t.TempDir()
-	srv := New(Options{Identities: s.o.Identities, Core: s.o.Core, Log: s.o.Log, SiteDir: dir, RequestsPerMinute: 1000})
+	sites := t.TempDir()
+	dir := filepath.Join(sites, "pay.example") // the test server's one domain
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Options{Identities: s.o.Identities, Core: s.o.Core, Log: s.o.Log, SitesDir: sites, RequestsPerMinute: 1000})
 	put := func(rel, body string) {
 		t.Helper()
 		p := filepath.Join(dir, rel)
@@ -209,11 +213,15 @@ func TestSiteFollowsTheFolder(t *testing.T) {
 // The site and the default page are read-only documents.
 func TestSiteAnswersOnlyGetAndHead(t *testing.T) {
 	s, _, _ := testServer(t)
-	dir := t.TempDir()
+	sites := t.TempDir()
+	dir := filepath.Join(sites, "pay.example")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>hello</h1>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	withSite := New(Options{Identities: s.o.Identities, Core: s.o.Core, Log: s.o.Log, SiteDir: dir, RequestsPerMinute: 1000})
+	withSite := New(Options{Identities: s.o.Identities, Core: s.o.Core, Log: s.o.Log, SitesDir: sites, RequestsPerMinute: 1000})
 	for name, srv := range map[string]*Server{"default page": s, "static site": withSite} {
 		for _, m := range []string{"POST", "PUT", "DELETE", "PATCH", "OPTIONS"} {
 			rec := get(srv, m, "/", "203.0.113.9")

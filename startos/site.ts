@@ -1,28 +1,30 @@
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { T } from '@start9labs/start-sdk'
+import { isDomainName, publicDomains } from './domains'
 import { sdk } from './sdk'
 
 /**
- * The optional static site (`site/` on the main volume, which edge mounts
- * read-only and serves at `/`) is managed by two actions. Neither daemon
- * takes part: StartOS receives the archive, and `edge site ...` — the
- * unpacker in service/internal/site — runs once in a throwaway container
- * that mounts the upload and site folders and nothing else.
+ * The optional static sites, one per domain (`sites/<domain>/` on the main
+ * volume; edge mounts `sites/` read-only and serves each domain's folder at
+ * that domain's `/`), are managed by two actions. Neither daemon takes
+ * part: StartOS receives the archive, and `edge site ...` — the unpacker in
+ * service/internal/site — runs once in a throwaway container that mounts
+ * the upload and sites folders and nothing else.
  */
 
 /** Largest archive StartOS will accept for the upload, in bytes. */
 export const maxArchiveBytes = 50 * 1024 * 1024
 
 /**
- * Where an archive lands. Not `site/`: everything there is served to the
- * internet, and an archive would be downloadable until it was unpacked.
+ * Where an archive lands. Not under `sites/`: everything there is served to
+ * the internet, and an archive would be downloadable until it was unpacked.
  * Nothing mounts this folder except the one-off that unpacks.
  */
 const uploadSubpath = 'upload'
-const siteSubpath = 'site'
+const sitesSubpath = 'sites'
 const uploadDir = () => sdk.volumes.main.subpath(`./${uploadSubpath}`)
-const siteDir = () => sdk.volumes.main.subpath(`./${siteSubpath}`)
+const sitesDir = () => sdk.volumes.main.subpath(`./${sitesSubpath}`)
 
 /** An upload is `upload/site-<16 hex>.zip`; anything else is not ours. */
 const archiveName = /(?:^|\/)upload\/(site-[0-9a-f]{16}\.zip)$/
@@ -43,7 +45,7 @@ export function archiveFile(volumePath: string): string | null {
  */
 export async function prepareFolders(): Promise<void> {
   await mkdir(uploadDir(), { recursive: true, mode: 0o700 })
-  await mkdir(siteDir(), { recursive: true, mode: 0o755 })
+  await mkdir(sitesDir(), { recursive: true, mode: 0o755 })
   const cutoff = Date.now() - 2 * 60 * 60 * 1000
   for (const name of await readdir(uploadDir())) {
     const file = join(uploadDir(), name)
@@ -76,8 +78,8 @@ export async function runSiteTool<Report>(
     })
     .mountVolume({
       volumeId: 'main',
-      subpath: siteSubpath,
-      mountpoint: '/site',
+      subpath: sitesSubpath,
+      mountpoint: '/sites',
       readonly: false,
     })
   const res = await sdk.SubContainer.withTemp(
@@ -93,4 +95,26 @@ export async function runSiteTool<Report>(
     throw new Error(said || `edge site ${args[0]} failed`)
   }
   return JSON.parse(String(res.stdout)) as Report
+}
+
+/**
+ * What the two actions offer in their domain select: the domains of the
+ * Public interface. With `withSites`, the
+ * domains that have a site folder too, served or not: a domain that has
+ * left the interface is listed for as long as its folder remains, so that
+ * its site can still be removed.
+ */
+export async function siteDomains(
+  effects: T.Effects,
+  withSites: boolean,
+): Promise<{ domains: string[]; served: string[] }> {
+  const served = (await publicDomains(effects).once()).map((d) => d.domain)
+  const domains = new Set(served)
+  if (withSites) {
+    await prepareFolders()
+    for (const entry of await readdir(sitesDir(), { withFileTypes: true }))
+      if (entry.isDirectory() && isDomainName(entry.name))
+        domains.add(entry.name)
+  }
+  return { domains: [...domains].sort(), served }
 }

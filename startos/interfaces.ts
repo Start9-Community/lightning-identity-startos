@@ -1,5 +1,4 @@
 import { i18n } from './i18n'
-import { primaryUrl } from './primaryUrl'
 import { sdk } from './sdk'
 import {
   adminHostId,
@@ -13,7 +12,8 @@ import {
 /**
  * Two interfaces on two hosts, and the split is the security model:
  *
- * - `public` is the one that gets a public domain. It serves only the LNURL,
+ * - `public` is the one that gets public domains, any number of them: every
+ *   one is served, and each identity lives on one. It serves only the LNURL,
  *   NIP-05 and relay endpoints from the credential-less edge process. The OS
  *   terminates TLS and adds X-Forwarded-For (`protocol: 'http'` sets
  *   addXForwardedHeaders).
@@ -29,7 +29,7 @@ export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
     name: i18n('Public'),
     id: publicInterfaceId,
     description: i18n(
-      'Lightning Address, NIP-05 and Nostr relay endpoints. Add your public domain here.',
+      'Lightning Address, NIP-05 and Nostr relay endpoints. Add your public domains here: every one is served, and each identity belongs to one of them.',
     ),
     type: 'api',
     masked: false,
@@ -57,8 +57,6 @@ export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
     query: {},
   })
 
-  // The launcher should open the admin UI, never the public domain.
-  void primaryUrl
   return [
     await publicOrigin.export([publicIface]),
     await adminOrigin.export([adminIface]),

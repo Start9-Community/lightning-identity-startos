@@ -15,7 +15,7 @@ export const manifest = setupManifest({
   donationUrl: null,
   description: { short, long },
   // `main` holds every subcontainer's slice (see main.ts for the subpaths);
-  // `startos` is mountless package state: the primary URL and the admin
+  // `startos` is mountless package state: the legacy primary URL and the admin
   // password hash, which no process inside the container should read as a
   // file.
   volumes: ['main', 'startos'],

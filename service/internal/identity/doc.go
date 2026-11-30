@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,11 +20,21 @@ import (
 const FileName = "edge.json"
 
 // Doc is the published document.
+//
+// A service can answer for several domains, and an identity lives on exactly
+// one of them: alice@a.example and alice@b.example are two identities with
+// nothing in common. Domains is every domain the service answers for; none
+// of them is special.
+//
+// Domain, BaseURL and RelayURL are read, never written: a document from
+// before identities had domains of their own names the service's one domain
+// there (see normalize).
 type Doc struct {
 	GeneratedAt time.Time   `json:"generated_at"`
-	Domain      string      `json:"domain"`    // host part of every address
-	BaseURL     string      `json:"base_url"`  // https://<domain>
-	RelayURL    string      `json:"relay_url"` // wss://<domain>/relay
+	Domain      string      `json:"domain,omitempty"`    // old documents only
+	BaseURL     string      `json:"base_url,omitempty"`  // old documents only
+	RelayURL    string      `json:"relay_url,omitempty"` // old documents only
+	Domains     []string    `json:"domains"`             // every domain served, lowercase
 	Identities  []Entry     `json:"identities"`
 	NWCClients  []NWCClient `json:"nwc_clients"`
 }
@@ -31,6 +42,8 @@ type Doc struct {
 // Entry is one identity as the public side sees it.
 type Entry struct {
 	Name           string   `json:"name"`
+	Domain         string   `json:"domain"`   // the one domain this identity is on
+	BaseURL        string   `json:"base_url"` // where that domain is served: https://<domain>
 	DisplayName    string   `json:"display_name"`
 	ZapPubkey      string   `json:"zap_pubkey"`
 	NWCPubkey      string   `json:"nwc_pubkey"`
@@ -50,18 +63,77 @@ type NWCClient struct {
 	Identity      string `json:"identity"`
 }
 
-// Lightning address of the entry.
-func (d *Doc) Address(e *Entry) string { return e.Name + "@" + d.Domain }
+// Address is the entry's Lightning Address and NIP-05 name.
+func (e *Entry) Address() string { return e.Name + "@" + e.Domain }
 
-// Find returns the entry for a name, or nil.
-func (d *Doc) Find(name string) *Entry {
+// Find returns the identity with this name on this domain, or nil. The
+// domain is not optional: the same name on another domain is someone else.
+func (d *Doc) Find(domain, name string) *Entry {
 	name = strings.ToLower(name)
+	if domain == "" {
+		return nil
+	}
 	for i := range d.Identities {
-		if d.Identities[i].Name == name {
+		if d.Identities[i].Name == name && d.Identities[i].Domain == domain {
 			return &d.Identities[i]
 		}
 	}
 	return nil
+}
+
+// Serves reports whether domain is one this service answers for.
+func (d *Doc) Serves(domain string) bool {
+	for _, have := range d.Domains {
+		if have == domain {
+			return true
+		}
+	}
+	return false
+}
+
+// DomainFor decides which of the served domains a request is for, from the
+// host name (or names, first match wins) it arrived with. A name that is
+// one of the served domains wins. If none is, and exactly one domain is
+// served, it is that one: a service with a single domain has always answered
+// whatever it was called (its .local name, its onion address), and still
+// does. With several domains and no match there is no answer, because any
+// guess would hand one domain's identities to a request meant for another.
+func (d *Doc) DomainFor(hosts ...string) string {
+	for _, h := range hosts {
+		if h = NormalizeHost(h); h != "" && d.Serves(h) {
+			return h
+		}
+	}
+	if len(d.Domains) == 1 {
+		return d.Domains[0]
+	}
+	return ""
+}
+
+// NormalizeHost reduces a Host header to a bare lowercase name: no port, no
+// trailing dot. It returns "" for anything that is not a plausible DNS name,
+// so that what comes back can be compared, logged and used as a folder name.
+func NormalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.IndexByte(host, ','); i >= 0 { // a forwarded list: the first is the original
+		host = strings.TrimSpace(host[:i])
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(host, ".")
+	if !ValidDomain(host) {
+		return ""
+	}
+	return host
+}
+
+var domainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// ValidDomain reports whether s is a lowercase DNS name (which is also what
+// makes it safe as a path segment: no slash, no "..", no leading dot).
+func ValidDomain(s string) bool {
+	return len(s) > 0 && len(s) <= 253 && domainRe.MatchString(s)
 }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9._-]{1,64}$`)
@@ -126,13 +198,41 @@ func (w *Watcher) Reload() error {
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return fmt.Errorf("parse %s: %w", w.path, err)
 	}
-	for i := range d.Identities {
-		d.Identities[i].Name = strings.ToLower(d.Identities[i].Name)
-	}
+	d.normalize()
 	w.mu.Lock()
 	w.doc, w.mtime, w.size = &d, st.ModTime(), st.Size()
 	w.mu.Unlock()
 	return nil
+}
+
+// normalize lowercases what is compared, and reads a document written before
+// identities had domains of their own as what it meant: one domain, and
+// every identity on it. (Core rewrites the document when it starts; this
+// covers the moment before it has.)
+func (d *Doc) normalize() {
+	d.Domain = strings.ToLower(d.Domain)
+	for i := range d.Domains {
+		d.Domains[i] = strings.ToLower(d.Domains[i])
+	}
+	if len(d.Domains) == 0 && d.Domain != "" {
+		d.Domains = []string{d.Domain}
+	}
+	for i := range d.Identities {
+		e := &d.Identities[i]
+		e.Name = strings.ToLower(e.Name)
+		e.Domain = strings.ToLower(e.Domain)
+		if e.Domain == "" {
+			e.Domain = d.Domain
+		}
+		if e.BaseURL == "" && e.Domain != "" {
+			if e.Domain == d.Domain && d.BaseURL != "" {
+				e.BaseURL = d.BaseURL
+			} else {
+				e.BaseURL = "https://" + e.Domain
+			}
+		}
+		e.BaseURL = strings.TrimRight(e.BaseURL, "/")
+	}
 }
 
 // Doc returns the current document (never nil).

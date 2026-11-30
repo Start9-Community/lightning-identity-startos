@@ -421,7 +421,7 @@ func (s *Service) Adjust(id *store.Identity, amountMsat int64, note string) (*st
 	if err := s.store.PutAdjustment(a); err != nil {
 		return nil, err
 	}
-	s.log.Info("balance adjusted", "identity", id.Name, "msat", amountMsat, "note", note)
+	s.log.Info("balance adjusted", "identity", id.Address(), "msat", amountMsat, "note", note)
 	return a, nil
 }
 
@@ -518,6 +518,6 @@ func (s *Service) payInternal(ctx context.Context, id *store.Identity, conn *sto
 		inv = cur
 	}
 	s.settleInvoice(ctx, inv, li.RPreimage, amount, now, "internal")
-	s.log.Info("self-payment settled", "hash", p.PaymentHash, "msat", amount, "from", id.Name, "to_identity", inv.IdentityID, "connection", conn.ID)
+	s.log.Info("self-payment settled", "hash", p.PaymentHash, "msat", amount, "from", id.Address(), "to_identity", inv.IdentityID, "connection", conn.ID)
 	return p, nil
 }
