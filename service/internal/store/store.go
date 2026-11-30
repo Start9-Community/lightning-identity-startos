@@ -22,6 +22,7 @@ var (
 	bInvByIdent  = []byte("inv_by_ident") // identity id + 0x00 + inv(created unix nano) + hash -> ""
 	bPendingZaps = []byte("pending_zaps") // payment hash -> ""
 	bMeta        = []byte("meta")         // "meta" -> Meta
+	bNWCRequests = []byte("nwc_requests") // request event id -> unix second until which it is remembered
 )
 
 // ErrNotFound is returned for a missing record.
@@ -42,7 +43,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bIdentities, bNames, bConnections, bConnByPK, bInvoices, bInvByIdent, bPendingZaps, bMeta} {
+		for _, b := range [][]byte{bIdentities, bNames, bConnections, bConnByPK, bInvoices, bInvByIdent, bPendingZaps, bMeta, bNWCRequests} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -360,6 +361,47 @@ func (s *Store) OpenInvoices() ([]*Invoice, error) {
 		})
 	})
 	return out, err
+}
+
+// ---- NWC requests ----
+
+// ClaimRequest records that an NWC request is being handled and reports
+// whether this is the first time it has been seen. The record is written
+// before the request runs and outlives the process, so a request a relay
+// delivers again — in a minute or after a restart — is not run again. A
+// request that was claimed and then interrupted is not retried either: for a
+// payment, running at most once is the safe side to fail on.
+//
+// The record is dropped once now is past until, which the caller sets to the
+// moment the request would be refused for its age anyway.
+func (s *Store) ClaimRequest(eventID string, until, now time.Time) (bool, error) {
+	if eventID == "" {
+		return false, errors.New("claim: empty request id")
+	}
+	first := false
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bNWCRequests)
+		var stale [][]byte
+		_ = b.ForEach(func(k, v []byte) error {
+			if len(v) != 8 || int64(binary.BigEndian.Uint64(v)) < now.Unix() {
+				stale = append(stale, append([]byte(nil), k...))
+			}
+			return nil
+		})
+		for _, k := range stale {
+			if err := b.Delete(k); err != nil {
+				return err
+			}
+		}
+		if b.Get([]byte(eventID)) != nil {
+			return nil
+		}
+		first = true
+		var v [8]byte
+		binary.BigEndian.PutUint64(v[:], uint64(until.Unix()))
+		return b.Put([]byte(eventID), v[:])
+	})
+	return first && err == nil, err
 }
 
 // ---- meta ----

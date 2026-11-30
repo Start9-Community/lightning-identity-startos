@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // DefaultSettings is what applies until the operator saves settings: route

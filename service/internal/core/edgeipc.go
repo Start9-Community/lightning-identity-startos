@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnurl"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // ServeEdge runs the unix socket edge talks to. Exactly three request types

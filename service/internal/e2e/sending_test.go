@@ -8,18 +8,19 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/guard"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnd"
-	"github.com/lundog/lightning-identity-startos/service/internal/macaroon"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/macaroon"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // TestSendingEndToEnd proves milestone 2's properties against the fake LND:
@@ -54,7 +55,20 @@ func TestSendingEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go g.Run(ctx)
+	guardDone := make(chan struct{})
+	go func() { _ = g.Run(ctx); close(guardDone) }()
+	// Registered after TempDir, so it runs before the directory is removed:
+	// the guard must be done writing its state by then (the test now ends
+	// on a payment, which the guard books a moment after core has its
+	// answer).
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-guardDone:
+		case <-time.After(3 * time.Second):
+		}
+		time.Sleep(50 * time.Millisecond)
+	})
 	waitFor(t, "receive credential", 10*time.Second, func() bool {
 		st, err := os.Stat(filepath.Join(credDir, "recv.macaroon"))
 		return err == nil && st.Size() > 0
@@ -329,6 +343,22 @@ func TestSendingEndToEnd(t *testing.T) {
 	}
 
 	// 9. Disable: the credential disappears and payments are RESTRICTED.
+	// Three things end a spend credential, and each holds without the other
+	// two. To see the first two alone, LND is made to fail the third.
+	spendKey := strconv.FormatUint(guard.SpendRootKeyID, 10)
+	deletions := func() int {
+		n := 0
+		for _, e := range lndFake.keys() {
+			if e == "delete "+spendKey {
+				n++
+			}
+		}
+		return n
+	}
+	deletedBefore := deletions()
+	lndFake.mu.Lock()
+	lndFake.deleteErr = true
+	lndFake.mu.Unlock()
 	if _, err := svc.DisableSending(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -340,19 +370,48 @@ func TestSendingEndToEnd(t *testing.T) {
 		t.Fatalf("expected RESTRICTED after disable, got %q", code)
 	}
 	// Even the old credential, if kept by a compromised core, is dead: the
-	// guard's latch is off.
+	// guard's latch is off. (LND still has the root key, so the request
+	// gets as far as the guard.)
 	_, err = direct.SendPaymentV2(ctx, lnd.SendPaymentRequest{PaymentRequest: makeFakeInvoice(1_000_000, false), FeeLimitMsat: 1000, TimeoutSeconds: 10})
 	if err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("stale credential after disable should be refused by the guard, got %v", err)
 	}
-	// Re-enabling bakes a credential under a new nonce; the stale one stays dead.
+	// The guard reports that the revocation is still owed, and turning
+	// sending back on does not get round it: nothing is baked under a key
+	// that should have been deleted.
+	waitFor(t, "the failed revocation is reported", 5*time.Second, func() bool {
+		st, err := svc.GuardStatus(ctx)
+		return err == nil && strings.Contains(fmt.Sprint(st["last_error"]), "revoke the spend credential")
+	})
 	writeAuth(true, 60_000_000, 120_000_000)
+	waitFor(t, "authorization consumed", 5*time.Second, func() bool {
+		st, err := svc.GuardStatus(ctx)
+		return err == nil && st["sending_enabled"] == true
+	})
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(credDir, "spend.macaroon")); err == nil {
+		t.Fatal("a spend credential was baked while the old spend root key was still at LND")
+	}
+	// LND answers again. The key goes, and LND itself now refuses the old
+	// credential, before the guard is asked anything.
+	lndFake.mu.Lock()
+	lndFake.deleteErr = false
+	lndFake.mu.Unlock()
+	if err := svc.RequestRebake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "spend root key deleted at LND", 5*time.Second, func() bool { return deletions() > deletedBefore })
+	// Sending is on again, so a credential is baked under a new key with
+	// the same id, and a new nonce; the stale one stays dead.
 	waitFor(t, "spend credential re-baked", 15*time.Second, func() bool {
 		st, err := os.Stat(filepath.Join(credDir, "spend.macaroon"))
 		return err == nil && st.Size() > 0
 	})
 	_, err = direct.SendPaymentV2(ctx, lnd.SendPaymentRequest{PaymentRequest: makeFakeInvoice(1_000_000, false), FeeLimitMsat: 1000, TimeoutSeconds: 10})
-	if err == nil || !strings.Contains(err.Error(), "current sending authorization") {
-		t.Fatalf("credential from the previous authorization should be refused, got %v", err)
+	if err == nil || !lnd.IsPermissionDenied(err) || strings.Contains(err.Error(), "guard:") {
+		t.Fatalf("credential from the previous authorization should be refused by LND itself, got %v", err)
+	}
+	if code, msg := call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(1_000_000, false)}); code != "" {
+		t.Fatalf("payment with the new credential: %s %s", code, msg)
 	}
 }

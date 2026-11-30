@@ -1,4 +1,4 @@
-module github.com/lundog/lightning-identity-startos/service
+module github.com/Start9-Community/lightning-identity-startos/service
 
 go 1.24.1
 

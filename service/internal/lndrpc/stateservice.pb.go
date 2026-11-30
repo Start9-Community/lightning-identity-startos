@@ -270,8 +270,8 @@ const file_stateservice_proto_rawDesc = "" +
 	"\x10WAITING_TO_START\x10\xff\x012\x95\x01\n" +
 	"\x05State\x12O\n" +
 	"\x0eSubscribeState\x12\x1c.lnrpc.SubscribeStateRequest\x1a\x1d.lnrpc.SubscribeStateResponse0\x01\x12;\n" +
-	"\bGetState\x12\x16.lnrpc.GetStateRequest\x1a\x17.lnrpc.GetStateResponseB\x98\x01\n" +
-	"\tcom.lnrpcB\x11StateserviceProtoP\x01ZDgithub.com/lundog/lightning-identity-startos/service/internal/lndrpc\xa2\x02\x03LXX\xaa\x02\x05Lnrpc\xca\x02\x05Lnrpc\xe2\x02\x11Lnrpc\\GPBMetadata\xea\x02\x05Lnrpcb\x06proto3"
+	"\bGetState\x12\x16.lnrpc.GetStateRequest\x1a\x17.lnrpc.GetStateResponseB\xa2\x01\n" +
+	"\tcom.lnrpcB\x11StateserviceProtoP\x01ZNgithub.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc\xa2\x02\x03LXX\xaa\x02\x05Lnrpc\xca\x02\x05Lnrpc\xe2\x02\x11Lnrpc\\GPBMetadata\xea\x02\x05Lnrpcb\x06proto3"
 
 var (
 	file_stateservice_proto_rawDescOnce sync.Once

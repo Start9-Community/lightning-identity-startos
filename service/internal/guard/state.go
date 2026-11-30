@@ -177,6 +177,9 @@ func (g *Guard) applyAuthorization() {
 	}
 	wasEnabled := g.state.SendingEnabled
 	g.state.SendingEnabled = a.Enabled
+	if !a.Enabled {
+		g.spendRevokeOwed = true
+	}
 	g.state.MaxPaymentMsat = a.MaxPaymentMsat
 	g.state.Max24hMsat = a.Max24hMsat
 	if a.Enabled && (!wasEnabled || g.state.Nonce == "") {
@@ -221,13 +224,20 @@ func (g *Guard) LowerCaps(maxPayment, max24h int64) error {
 }
 
 // DisableSending flips the latch off and removes the spend credential. It is
-// the free direction: anyone who can reach the guard socket may do it.
+// the free direction: anyone who can reach the guard socket may do it. The
+// latch takes effect here and now; the wake-up is for the last step, the
+// deletion of the spend root key at LND (see revokeSpendKeyIfOff).
 func (g *Guard) DisableSending() error {
 	g.stateMu.Lock()
 	g.state.SendingEnabled = false
 	err := g.saveStateLocked()
+	g.spendRevokeOwed = true
 	g.stateMu.Unlock()
 	g.dropSpendCredential()
+	select {
+	case g.kick <- struct{}{}:
+	default:
+	}
 	return err
 }
 

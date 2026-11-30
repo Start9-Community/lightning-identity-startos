@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,18 +28,18 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip04"
 	"github.com/nbd-wtf/go-nostr/nip44"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/edge"
-	"github.com/lundog/lightning-identity-startos/service/internal/guard"
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/identity"
-	"github.com/lundog/lightning-identity-startos/service/internal/ipc"
-	"github.com/lundog/lightning-identity-startos/service/internal/lnurl"
-	"github.com/lundog/lightning-identity-startos/service/internal/macaroon"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
-	"github.com/lundog/lightning-identity-startos/service/internal/relay"
-	"github.com/lundog/lightning-identity-startos/service/internal/store"
-	"github.com/lundog/lightning-identity-startos/service/internal/zap"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/edge"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/macaroon"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/relay"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/zap"
 )
 
 func waitFor(t *testing.T, what string, d time.Duration, fn func() bool) {
@@ -111,7 +112,8 @@ func TestEndToEnd(t *testing.T) {
 	}
 	defer svc.Close()
 	svc.PublishIdentities()
-	n := nwc.New(svc, logger)
+	nwcLog := &logTap{Handler: logger.Handler()}
+	n := nwc.New(svc, slog.New(nwcLog))
 	go svc.ServeEdge(ctx)
 	go svc.WatchInvoices(ctx)
 	go n.Run(ctx)
@@ -284,6 +286,28 @@ func TestEndToEnd(t *testing.T) {
 	_ = bad.Sign(strangerSK)
 	if err := rc.Publish(ctx, bad); err == nil {
 		t.Fatal("relay accepted an NWC request from an unpaired client")
+	}
+
+	// A wallet whose clock is wrong. Its requests are refused, and the
+	// operator has to be able to see why: on a real node a phone set ten
+	// minutes slow got no answer and left nothing in core's log, because
+	// core had asked the relay only for recent requests and the relay,
+	// correctly, never sent these. They must reach core, over the relay,
+	// and be refused there by name. (Ten minutes fast was always logged:
+	// a filter has no upper bound.)
+	for want, at := range map[string]time.Time{
+		"too old":                          time.Now().Add(-10 * time.Minute),
+		"from before this service started": time.Now().Add(-90 * time.Second),
+		"dated in the future":              time.Now().Add(10 * time.Minute),
+	} {
+		skewed := nostr.Event{Kind: nwc.KindRequest, CreatedAt: nostr.Timestamp(at.Unix()), Content: enc, Tags: nostr.Tags{{"p", alice.NWCPubkey}, {"encryption", "nip44_v2"}}}
+		_ = skewed.Sign(clientSK)
+		if err := rc.Publish(ctx, skewed); err != nil {
+			t.Fatalf("the relay refused a request dated %s: %v", at.UTC().Format(time.RFC3339), err)
+		}
+		waitFor(t, "core says why it ignored a request that is "+want, 5*time.Second, func() bool {
+			return nwcLog.has("request ignored, "+want, skewed.ID)
+		})
 	}
 
 	// Damus's wallet screen sends its request first and subscribes for the
@@ -535,4 +559,40 @@ func copyBody(b *strings.Builder, res *http.Response) (int64, error) {
 			return n, nil
 		}
 	}
+}
+
+// logTap records what one component logs, so a test can require that a
+// refusal was explained and not merely that nothing happened.
+type logTap struct {
+	slog.Handler
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logTap) Handle(ctx context.Context, r slog.Record) error {
+	line := r.Message
+	r.Attrs(func(a slog.Attr) bool {
+		line += " " + a.Key + "=" + a.Value.String()
+		return true
+	})
+	l.mu.Lock()
+	l.lines = append(l.lines, line)
+	l.mu.Unlock()
+	return l.Handler.Handle(ctx, r)
+}
+
+// has reports whether one logged line contains every one of the parts.
+func (l *logTap) has(parts ...string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+next:
+	for _, line := range l.lines {
+		for _, p := range parts {
+			if !strings.Contains(line, p) {
+				continue next
+			}
+		}
+		return true
+	}
+	return false
 }

@@ -12,10 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lundog/lightning-identity-startos/service/internal/admin"
-	"github.com/lundog/lightning-identity-startos/service/internal/core"
-	"github.com/lundog/lightning-identity-startos/service/internal/httpx"
-	"github.com/lundog/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/admin"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 )
 
 func main() {
@@ -44,8 +44,8 @@ func main() {
 		DataDir:        httpx.Env("CORE_DATA", "/core"),
 		CredentialsDir: httpx.Env("CREDENTIALS_DIR", "/credentials"),
 		IdentitiesDir:  httpx.Env("IDENTITIES_DIR", "/identities"),
-		GuardSocket:    httpx.Env("GUARD_SOCKET", "/run/lightning-identity/guard.sock"),
-		EdgeSocket:     httpx.Env("EDGE_SOCKET", "/run/lightning-identity/edge-core.sock"),
+		GuardSocket:    httpx.Env("GUARD_SOCKET", "/run/lightning-identity/guard/guard.sock"),
+		EdgeSocket:     httpx.Env("EDGE_SOCKET", "/run/lightning-identity/core/edge-core.sock"),
 		EdgeUIDs:       httpx.EnvUIDs("EDGE_UIDS"),
 		LNDRestURL:     httpx.Env("LND_REST_URL", ""),
 		LNDCAFile:      caFile,
