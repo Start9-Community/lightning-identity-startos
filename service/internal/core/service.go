@@ -155,6 +155,10 @@ func New(cfg Config) (*Service, error) {
 			cfg.Log.Warn("identities left without a domain: their names are taken on the domain this service had; choose a domain for them or delete them in the Admin UI", "count", skipped, "domain", legacy)
 		}
 	}
+	if err := st.AssignInvoiceAddresses(); err != nil {
+		st.Close()
+		return nil, fmt.Errorf("assign invoice addresses: %w", err)
+	}
 	return s, nil
 }
 

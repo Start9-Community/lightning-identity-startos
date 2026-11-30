@@ -93,6 +93,60 @@ func TestIdentitiesAndNames(t *testing.T) {
 	}
 }
 
+func TestAssignInvoiceAddresses(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []*Identity{
+		{ID: "legacy", Name: "alice", Domain: "old.example"},
+		{ID: "unassigned", Name: "bob"},
+	} {
+		if err := s.PutIdentity(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, inv := range []*Invoice{
+		{PaymentHash: "legacy", IdentityID: "legacy"},
+		{PaymentHash: "recorded", IdentityID: "legacy", Address: "alice@earlier.example"},
+		{PaymentHash: "orphan", IdentityID: "deleted"},
+		{PaymentHash: "unassigned", IdentityID: "unassigned"},
+	} {
+		if err := s.PutInvoice(inv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AssignInvoiceAddresses(); err != nil {
+		t.Fatal(err)
+	}
+	for hash, want := range map[string]string{
+		"legacy": "alice@old.example", "recorded": "alice@earlier.example", "orphan": "", "unassigned": "",
+	} {
+		inv, err := s.GetInvoice(hash)
+		if err != nil || inv.Address != want {
+			t.Fatalf("invoice %s: %+v %v, want address %q", hash, inv, err, want)
+		}
+	}
+	id, err := s.GetIdentity("legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Domain = "new.example"
+	if err := s.PutIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AssignInvoiceAddresses(); err != nil {
+		t.Fatal(err)
+	}
+	for hash, want := range map[string]string{"legacy": "alice@old.example", "recorded": "alice@earlier.example"} {
+		inv, err := s.GetInvoice(hash)
+		if err != nil || inv.Address != want {
+			t.Fatalf("after a move and repeated assignment, invoice %s: %+v %v, want address %q", hash, inv, err, want)
+		}
+	}
+}
+
 func TestInvoicesOrderAndPending(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {

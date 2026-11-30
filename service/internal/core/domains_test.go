@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -293,6 +294,62 @@ func TestIdentitiesFromBeforeDomainsStayWhereTheyWere(t *testing.T) {
 	defer gone.Close()
 	if got, _ := gone.Store().GetIdentity("id-bob"); got.Address() != "bob@old.example" {
 		t.Errorf("bob, whose domain was gone at the upgrade: %s", got.Address())
+	}
+}
+
+func TestLegacyInvoicesVerifyAfterAnIdentityMoves(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "core"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "core", "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutIdentity(&store.Identity{ID: "legacy", Name: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("a", 64)
+	if err := st.PutInvoice(&store.Invoice{PaymentHash: hash, IdentityID: "legacy", State: store.InvoiceSettled, Bolt11: "lnbc1test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := domainsCore(t, dir, "https://old.example", "https://old.example", "https://new.example")
+	ctx := context.Background()
+	if _, err := s.Verify(ctx, hash, "alice", "old.example"); err != nil {
+		s.Close()
+		t.Fatalf("legacy invoice after upgrade: %v", err)
+	}
+	id, err := s.Store().GetIdentity("legacy")
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	id.Domain = "new.example"
+	if err := s.UpdateIdentity(id); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if v, err := s.Verify(ctx, hash, "alice", "old.example"); err != nil || !v.Settled {
+		s.Close()
+		t.Fatalf("legacy invoice at its original address after a move: %+v %v", v, err)
+	}
+	if _, err := s.Verify(ctx, hash, "alice", "new.example"); err == nil {
+		s.Close()
+		t.Fatal("a legacy invoice verifies at the destination address")
+	}
+	s.Close()
+
+	s = domainsCore(t, dir, "https://old.example", "https://old.example", "https://new.example")
+	defer s.Close()
+	if _, err := s.Verify(ctx, hash, "alice", "old.example"); err != nil {
+		t.Fatalf("legacy invoice after a move and restart: %v", err)
+	}
+	if _, err := s.Verify(ctx, hash, "alice", "new.example"); err == nil {
+		t.Fatal("a restart reassigned the legacy invoice to the destination address")
 	}
 }
 

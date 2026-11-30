@@ -330,8 +330,6 @@ func (s *Store) ListConnections(identityID string) ([]*Connection, error) {
 	return out, err
 }
 
-// ---- invoices ----
-
 func invIndexKey(identityID string, created time.Time, hash string) []byte {
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], ^uint64(created.UnixNano())) // newest first
@@ -340,6 +338,43 @@ func invIndexKey(identityID string, created time.Time, hash string) []byte {
 	k = append(k, 0)
 	k = append(k, ts[:]...)
 	return append(k, hash...)
+}
+
+// AssignInvoiceAddresses records missing addresses before identities can move.
+// Deleted identities and identities without a domain leave their invoices unchanged.
+func (s *Store) AssignInvoiceAddresses() error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		invoices := tx.Bucket(bInvoices)
+		var updates []Invoice
+		if err := invoices.ForEach(func(_, raw []byte) error {
+			var inv Invoice
+			if err := json.Unmarshal(raw, &inv); err != nil {
+				return err
+			}
+			if inv.Address != "" {
+				return nil
+			}
+			var id Identity
+			if err := get(tx.Bucket(bIdentities), inv.IdentityID, &id); errors.Is(err, ErrNotFound) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			if id.Domain != "" {
+				inv.Address = id.Address()
+				updates = append(updates, inv)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for i := range updates {
+			if err := put(invoices, updates[i].PaymentHash, &updates[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // UpdateInvoice applies fn to the stored invoice inside one write

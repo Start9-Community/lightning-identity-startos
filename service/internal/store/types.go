@@ -116,7 +116,7 @@ type Invoice struct {
 	// Address is the identity's address (name@domain) when the invoice was
 	// issued, which is the address its LUD-21 verify URL names. It is
 	// recorded because the identity's own address can change afterwards.
-	// Empty on invoices from before it was recorded.
+	// Startup records legacy invoices' addresses before identities can move.
 	Address         string    `json:"address,omitempty"`
 	ConnectionID    string    `json:"connection_id,omitempty"`
 	Source          string    `json:"source"`
