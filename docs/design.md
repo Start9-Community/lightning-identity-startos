@@ -519,3 +519,33 @@ On the node (2026-11-30), with this installed: an invoice settled under an earli
 **On the node (2026-11-30).** With both commits installed on the live node, an invoice was fetched by hand from an identity's callback and the identity then disabled: its address stopped resolving, verify answered "not settled" where it had answered 404, and after the invoice was paid from another node verify showed it settled with its preimage and the identity was credited. The same with an identity moved to the other domain while its invoice was outstanding: the invoice verified at the old address and not at the new, before and after it was paid. A name that could not be one was refused. The site case was not staged on the node; it rests on its test.
 
 The log showed one thing worth writing down, which is as designed and older than this change. A payment that arrives for a disabled identity is credited, but the wallet notification for it is refused by the embedded relay ("not a wallet service key"). A disabled identity's wallet is switched off: its keys are not in the document the relay goes by, and core serves it no requests. Core still tries to send the notification and logs the refusal. A connected app sees the payment in its history once the identity is enabled again.
+
+## 17. After the release: making it easier to read (2026-11-30)
+
+0.1.1:0 was merged and published to the community beta registry. What follows is polish: changes to what an operator sees, with the trust model left alone. The first two went out together as 0.1.2:0.
+
+### 17.1 The Credentials health check says where sending stands (0.1.2:0)
+
+The check tested that `recv.macaroon` existed and said "Receive credential baked". That is all it could say for an installation that only receives, since a spend credential exists only while sending is authorized and a check that required one would never pass. But it said the same thing in three different situations: sending off, sending on and working, and sending authorized with every payment being refused. Only the Admin UI told them apart, and StartOS's own page is where an operator looks first.
+
+The guard has always written a `status.json` beside the credentials for health checks to read. The check now reads it, with the two macaroons' sizes (never their contents), from the package's own code rather than by running a command in the guard's container every half minute. What it reports:
+
+- No receive credential: failing, "Waiting for LND to unlock…", as before.
+- Sending off: passing, "Receive credential baked. Sending is off."
+- Sending on, the caps check registered with LND and the spend credential baked: passing, "Receive and spend credentials baked. Sending is on."
+- Sending authorized but the caps check not registered, or the spend credential not baked: **failing**, saying which, that receiving still works and that every payment is refused. The caps check is named first, because without it LND refuses the credential whether or not the file is there.
+- A status that cannot be read: passing, with the old message and nothing claimed about sending.
+
+Failing, not a milder state, for the fourth: the operator turned sending on and nothing can be sent, which is what the Admin UI already lists under Needs attention. The guard passes through that state for a moment at every start and whenever sending is authorized (receive credential first, then the caps check, then the spend credential), and a poll that lands there would show a fault until the next poll half a minute later. So a not-ready verdict is looked at again after five seconds and reported only if it has held.
+
+This change is the package's code only. The logic was exercised against files in each of these states with a throwaway script, since the repository has no test runner for the package's TypeScript; that is a gap, and the next change of this kind should bring one.
+
+The version graph now lists 0.1.1:0 beside the current version, so that going back from 0.1.2:0 to 0.1.1:0 is allowed (nothing on disk differs) while going back past 0.1.1:0 stays impossible.
+
+### 17.2 Payment hashes on an identity's page (0.1.2:0)
+
+The payment hash is what ties an invoice or a payment to everything outside this service: the LUD-21 verify URL, a wallet's history, LND's own records, the log. The identity's page listed invoices and payments without it, so the only place to find one was the log, which is where it had to be dug out of during the review of §16.11.
+
+Both lists now have a Payment hash column. Sixty-four characters would crowd out the other columns, and the page runs no script (§5.2), so there is no copy button to hide the length behind. The whole hash is in the page and the stylesheet does the rest: the cell shows about a dozen characters and an ellipsis, one click selects all of it, and what is copied is the full hash. Hovering shows it in a tooltip. Checked in a browser at desktop and phone widths: the click selects all 64 characters, and on a phone the column is reached by scrolling the card sideways, as the rest of these tables already were.
+
+A hash is not a secret; the preimage is, and it is on no page. Adjustments have no payment hash of their own (a wallet sees a synthetic one, §6.3) and their table is unchanged.
