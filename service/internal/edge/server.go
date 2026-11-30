@@ -34,8 +34,10 @@ type Options struct {
 	Identities *identity.Watcher
 	Core       *ipc.Client
 	Relay      *khatru.Relay
-	SiteDir    string // optional static site served at /
-	Log        *slog.Logger
+	// SitesDir holds the optional static sites, one folder per domain:
+	// SitesDir/<domain>/index.html is that domain's landing page.
+	SitesDir string
+	Log      *slog.Logger
 	// Rate limits: per-identity invoice requests and per-client requests
 	// (the bucket holds one minute's worth, so that is also the burst).
 	InvoicesPerMinute int
@@ -60,7 +62,6 @@ type Server struct {
 	perIP   *httpx.Limiter
 	noted   *httpx.Limiter // at most one "rate limited" log line a minute per client
 	abuse   *missGuard
-	site    http.Handler // serves Options.SiteDir; used only while it holds a site
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -93,15 +94,30 @@ func New(o Options) *Server {
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("/relay", s.relay)
 	s.mux.HandleFunc("/relay/", s.relay)
-	// A site is served while the folder holds an index.html, which root
-	// checks on each request: the Upload Site and Remove Site actions (or an
-	// operator with a file manager) change the folder while this runs, and a
-	// restart to notice would drop every wallet's relay connection.
-	if o.SiteDir != "" {
-		s.site = http.FileServer(noDirListing{http.Dir(o.SiteDir)})
-	}
 	s.mux.HandleFunc("/", s.root)
 	return s
+}
+
+// domainOf decides which served domain a request is for, from its Host
+// header: what the client asked for, which the OS proxy passes on unchanged.
+// (X-Forwarded-Host is not consulted. The OS proxy strips every
+// client-supplied X-Forwarded-* header and sets only -For and -Proto, so it
+// never arrives.) The header is the client's to set, and that is fine: every
+// answer here is public, and each names its own domain, so a request that
+// lies about its host learns what it could have asked honestly. "" means the
+// request is for no domain this service has, when it has more than one (see
+// identity.Doc.DomainFor).
+func domainOf(doc *identity.Doc, r *http.Request) string {
+	return doc.DomainFor(r.Host)
+}
+
+// logHost is the Host header for the access log, cut to a DNS name's length.
+func logHost(r *http.Request) string {
+	h := r.Host
+	if len(h) > 253 {
+		h = h[:253]
+	}
+	return h
 }
 
 // ServeHTTP applies the per-client limits and security headers, then routes.
@@ -143,7 +159,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if sw.hijacked {
 		sw.status = http.StatusSwitchingProtocols
 	}
-	s.o.Log.Info("edge: request", "ip", ip, "method", r.Method, "path", r.URL.Path, "status", sw.status, "ms", time.Since(start).Milliseconds(), "ua", r.UserAgent())
+	s.o.Log.Info("edge: request", "ip", ip, "host", logHost(r), "method", r.Method, "path", r.URL.Path, "status", sw.status, "ms", time.Since(start).Milliseconds(), "ua", r.UserAgent())
 	if !local && isMiss(sw.status) && blockable(ip) && s.abuse.miss(key) {
 		s.o.Log.Warn("edge: address blocked", "ip", ip, "why", "more than "+strconv.Itoa(MissesPerMinute)+" not-found requests in a minute", "minutes", int(BlockFor.Minutes()), "last_path", r.URL.Path)
 	}
@@ -185,25 +201,27 @@ func cors(w http.ResponseWriter) {
 func (s *Server) lnurlp(w http.ResponseWriter, r *http.Request) {
 	cors(w)
 	doc := s.o.Identities.Doc()
-	e := doc.Find(r.PathValue("name"))
-	if e == nil || doc.BaseURL == "" {
+	e := doc.Find(domainOf(doc, r), r.PathValue("name"))
+	if e == nil {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown address")
 		return
 	}
 	w.Header().Set("Cache-Control", "public, max-age=60")
-	httpx.JSON(w, http.StatusOK, lnurl.BuildPayResponse(doc, e))
+	httpx.JSON(w, http.StatusOK, lnurl.BuildPayResponse(e))
 }
 
 func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	cors(w)
 	doc := s.o.Identities.Doc()
 	name := strings.ToLower(r.PathValue("name"))
-	e := doc.Find(name)
+	e := doc.Find(domainOf(doc, r), name)
 	if e == nil {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown address")
 		return
 	}
-	if !s.perName.Allow(name) {
+	// One budget per address: the same name on another domain is another
+	// identity, and must not be starved by this one's traffic.
+	if !s.perName.Allow(e.Address()) {
 		httpx.LNURLError(w, http.StatusTooManyRequests, "too many invoice requests for this address, try again shortly")
 		return
 	}
@@ -217,7 +235,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		httpx.LNURLError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req := lnurl.CallbackRequest{Identity: name, AmountMsat: amount}
+	req := lnurl.CallbackRequest{Identity: name, Domain: e.Domain, AmountMsat: amount}
 	if c := q.Get("comment"); c != "" {
 		if err := lnurl.ValidateComment(e.CommentAllowed, c); err != nil {
 			httpx.LNURLError(w, http.StatusBadRequest, err.Error())
@@ -244,11 +262,11 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		}
 		zreq, err := zap.Validate(zr, amount)
 		if err != nil {
-			s.o.Log.Warn("zap request rejected", "name", name, "amount_msat", amount, "ip", httpx.ClientIP(r), "err", err)
+			s.o.Log.Warn("zap request rejected", "address", e.Address(), "amount_msat", amount, "ip", httpx.ClientIP(r), "err", err)
 			httpx.LNURLError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.o.Log.Info("nostr: zap request", "kind", zreq.Event.Kind, "id", zreq.Event.ID, "pubkey", zreq.Event.PubKey, "p", zreq.Recipient, "e", zreq.EventID, "name", name, "amount_msat", amount, "relays", zreq.Relays, "ip", httpx.ClientIP(r))
+		s.o.Log.Info("nostr: zap request", "kind", zreq.Event.Kind, "id", zreq.Event.ID, "pubkey", zreq.Event.PubKey, "p", zreq.Recipient, "e", zreq.EventID, "address", e.Address(), "amount_msat", amount, "relays", zreq.Relays, "ip", httpx.ClientIP(r))
 		req.ZapRequest = zr
 	}
 	var res struct {
@@ -270,7 +288,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, lnurl.CallbackResponse{
 		PR:     res.PR,
 		Routes: []string{},
-		Verify: strings.TrimRight(doc.BaseURL, "/") + "/lnurlp/" + name + "/verify/" + res.PaymentHash,
+		Verify: strings.TrimRight(e.BaseURL, "/") + "/lnurlp/" + name + "/verify/" + res.PaymentHash,
 	})
 }
 
@@ -281,10 +299,19 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		httpx.LNURLError(w, http.StatusBadRequest, "bad payment hash")
 		return
 	}
+	// The address is settled here, from the document, so that core is asked
+	// about an invoice of one identity and of no other: an invoice of the
+	// same name on another domain is "unknown" on this one.
+	doc := s.o.Identities.Doc()
+	e := doc.Find(domainOf(doc, r), r.PathValue("name"))
+	if e == nil {
+		httpx.LNURLError(w, http.StatusNotFound, "unknown invoice")
+		return
+	}
 	var res lnurl.VerifyResponse
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.o.Core.Call(ctx, "verify_invoice", map[string]string{"payment_hash": hash, "identity": strings.ToLower(r.PathValue("name"))}, &res); err != nil {
+	if err := s.o.Core.Call(ctx, "verify_invoice", map[string]string{"payment_hash": hash, "identity": e.Name, "domain": e.Domain}, &res); err != nil {
 		httpx.LNURLError(w, http.StatusNotFound, "unknown invoice")
 		return
 	}
@@ -296,8 +323,11 @@ func (s *Server) nip05(w http.ResponseWriter, r *http.Request) {
 	doc := s.o.Identities.Doc()
 	names := map[string]string{}
 	want := strings.ToLower(r.URL.Query().Get("name"))
+	// NIP-05 names belong to the domain they are asked of: a name verified
+	// on one domain says nothing about the same name on another.
+	domain := domainOf(doc, r)
 	for _, e := range doc.Identities {
-		if !e.NIP05 || e.UserPubkey == "" {
+		if !e.NIP05 || e.UserPubkey == "" || domain == "" || e.Domain != domain {
 			continue
 		}
 		if want != "" && e.Name != want {
@@ -373,14 +403,19 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.site != nil && site.Present(s.o.SiteDir) {
+	// Each domain has its own site folder, and a site is served while that
+	// folder holds an index.html, which is checked on each request: the
+	// Upload Site and Remove Site actions (or an operator with a file
+	// manager) change the folders while this runs, and a restart to notice
+	// would drop every wallet's relay connection.
+	if dir := s.siteDir(r); dir != "" && site.Present(dir) {
 		// Hidden files are never part of a site: not a .env or .git that
 		// came along with the folder, not the installer's work folders.
 		if !site.Served(r.URL.Path) {
 			http.NotFound(w, r)
 			return
 		}
-		s.site.ServeHTTP(w, r)
+		http.FileServer(noDirListing{http.Dir(dir)}).ServeHTTP(w, r)
 		return
 	}
 	if r.URL.Path != "/" {
@@ -389,6 +424,21 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("Lightning addresses are served from this domain.\n"))
+}
+
+// siteDir is the folder a request's site would be in: the one named after the
+// domain the request is for. "" when there are no sites, or the request is
+// for no domain of this service. The name is one of the served domains, and
+// is checked again to be a DNS name before it becomes part of a path.
+func (s *Server) siteDir(r *http.Request) string {
+	if s.o.SitesDir == "" {
+		return ""
+	}
+	domain := domainOf(s.o.Identities.Doc(), r)
+	if !identity.ValidDomain(domain) {
+		return ""
+	}
+	return filepath.Join(s.o.SitesDir, domain)
 }
 
 // noDirListing hides directory indexes from the static site.

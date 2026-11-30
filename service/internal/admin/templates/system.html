@@ -1,13 +1,13 @@
 {{template "head" .}}
 <p class="back"><a href="/">← Dashboard</a></p>
 <div class="card"><h2>Public endpoints</h2>
-{{if .Domain}}<table class="kv">
-<tr><th>Domain</th><td>{{.Domain}}</td></tr>
-<tr><th>Lightning Addresses</th><td class="mono">name@{{.Domain}}</td></tr>
-<tr><th>LNURL and NIP-05</th><td class="mono">{{.Config.BaseURL}}/.well-known/…</td></tr>
-<tr><th>Relay</th><td class="mono">{{.Config.RelayURL}}</td></tr>
-</table>
-{{else}}<p class="bad">No primary domain is set. Run <b>Set Primary Domain</b> in StartOS.</p>{{end}}
+{{if .Domains}}<table><tr><th>Domain</th><th>Lightning Addresses</th><th>LNURL and NIP-05</th><th>Relay</th></tr>
+{{range .Endpoints}}<tr><td>{{.Domain}}</td>
+<td class="mono">name@{{.Domain}}</td>
+<td class="mono">{{.BaseURL}}/.well-known/…</td>
+<td class="mono">{{.RelayURL}}</td></tr>{{end}}</table>
+<p class="mut">Every domain of the Public interface is served. An identity is on one of them, and the same name on another is a different identity. It is one relay under each name. Add or remove domains on the <b>Public</b> interface in StartOS; the service restarts when they change.</p>
+{{else}}<p class="bad">This service has no public domain yet. Add one to the <b>Public</b> interface in StartOS.</p>{{end}}
 </div>
 
 <div class="card"><h2>LND node</h2>

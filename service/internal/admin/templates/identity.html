@@ -1,13 +1,14 @@
 {{template "head" .}}
 <p class="back"><a href="/">← Dashboard</a></p>
 <div class="card">
-<h1>{{.Identity.Name}} <span class="mut">· {{.Address}}</span></h1>
+<h1>{{.Address}}</h1>
+{{if .Stranded}}<p class="warn">{{.Identity.Domain}} is not a domain of this service, so this address does not resolve. Add the domain back to the Public interface in StartOS, or move this identity to another domain under Settings below.</p>{{end}}
 <table class="kv">
 <tr><th>Lightning Address</th><td class="mono">{{.Address}}</td></tr>
 <tr><th>NIP-05</th><td>{{if .Identity.NIP05Enabled}}<span class="ok">{{.Address}}</span> → <span class="mono">{{npub .Identity.UserPubkey}}</span>{{else}}<span class="mut">off</span>{{end}}</td></tr>
 <tr><th>Zap signing key</th><td class="mono">{{npub .Identity.ZapPubkey}}</td></tr>
 <tr><th>Wallet service key</th><td class="mono">{{npub .Identity.NWCPubkey}}</td></tr>
-<tr><th>LNURL document</th><td class="mono">{{.Config.BaseURL}}/.well-known/lnurlp/{{.Identity.Name}}</td></tr>
+<tr><th>LNURL document</th><td class="mono">{{.BaseURL}}/.well-known/lnurlp/{{.Identity.Name}}</td></tr>
 </table>
 <p></p>
 {{template "confirm" dict "Action" (print "/identities/" .Identity.ID "/rotate-zap") "Label" "Rotate zap key" "Ask" "Future zap receipts are signed by a new key. Receipts already published keep the old one." "Yes" "Yes, rotate the zap key"}}

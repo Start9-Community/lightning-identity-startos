@@ -83,12 +83,12 @@ func TestLookupAsksTheNodeAboutAnUnpaidInvoice(t *testing.T) {
 	// LUD-21 verify, which a payer's wallet polls: same.
 	inv = r.result(t, "make_invoice", map[string]any{"amount": 5_000})
 	hash = inv["payment_hash"].(string)
-	if v, err := r.svc.Verify(r.ctx, hash, ""); err != nil || v.Settled {
+	if v, err := r.svc.Verify(r.ctx, hash, "", ""); err != nil || v.Settled {
 		t.Fatalf("verify of an unpaid invoice: %+v %v", v, err)
 	}
 	r.lnd.settleSilently(hash, time.Minute)
 	time.Sleep(3200 * time.Millisecond) // past the per-invoice limit the first verify used up
-	if v, err := r.svc.Verify(r.ctx, hash, ""); err != nil || !v.Settled || v.Preimage == nil {
+	if v, err := r.svc.Verify(r.ctx, hash, "", ""); err != nil || !v.Settled || v.Preimage == nil {
 		t.Fatalf("verify did not learn of the payment from the node: %+v %v", v, err)
 	}
 
@@ -98,7 +98,7 @@ func TestLookupAsksTheNodeAboutAnUnpaidInvoice(t *testing.T) {
 	hash = inv["payment_hash"].(string)
 	for i := 0; i < 25; i++ {
 		_ = r.result(t, "lookup_invoice", map[string]any{"payment_hash": hash})
-		_, _ = r.svc.Verify(r.ctx, hash, "")
+		_, _ = r.svc.Verify(r.ctx, hash, "", "")
 	}
 	if n, _ := r.lnd.counts(hash); n < 1 || n > 3 {
 		t.Fatalf("50 lookups of one unpaid invoice asked the node %d times, want 1 to 3", n)

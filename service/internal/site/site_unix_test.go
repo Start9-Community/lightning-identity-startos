@@ -34,3 +34,17 @@ func TestInstalledFilesAreReadableWhateverTheUmask(t *testing.T) {
 		}
 	}
 }
+
+// The same for the folder made for a domain's site.
+func TestDomainFolderIsReadableWhateverTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	sites := t.TempDir()
+	dir, err := DomainDir(sites, "a.example", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o755 {
+		t.Errorf("the domain folder has mode %v, want 0755 (%v)", st.Mode().Perm(), err)
+	}
+}

@@ -25,6 +25,8 @@ func testServer(t *testing.T) (*Server, *identity.Doc, chan ipc.Request) {
 	dir := t.TempDir()
 	zapPK, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
 	userPK, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
+	// Written as a release from before identities had domains wrote it:
+	// one domain for the service, none on the identity. Edge still reads it.
 	doc := &identity.Doc{Domain: "pay.example", BaseURL: "https://pay.example", RelayURL: "wss://pay.example/relay",
 		Identities: []identity.Entry{{Name: "alice", DisplayName: "Alice", ZapPubkey: zapPK, UserPubkey: userPK, NIP05: true, MinMsat: 1000, MaxMsat: 100000, CommentAllowed: 20}}}
 	if err := identity.Write(dir, doc); err != nil {

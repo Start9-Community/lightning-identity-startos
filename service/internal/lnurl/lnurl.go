@@ -20,6 +20,8 @@ const (
 	MaxCommentAllowed = 1_024
 	MaxPayerData      = 1_024
 	MaxZapRequest     = 4_096
+	MaxName           = 64  // an identity's name is far shorter; this bounds what edge may pass on
+	MaxDomain         = 253 // the longest DNS name
 )
 
 // PayResponse is the LUD-06 pay request document.
@@ -63,13 +65,15 @@ func MetadataHash(metadata string) []byte {
 	return h[:]
 }
 
-// BuildPayResponse assembles the document for an identity on a domain.
-func BuildPayResponse(doc *identity.Doc, e *identity.Entry) PayResponse {
+// BuildPayResponse assembles the document for an identity. Everything in it
+// that names a host names the identity's own domain, never the one the
+// request happened to arrive with.
+func BuildPayResponse(e *identity.Entry) PayResponse {
 	min, max := ClampBounds(e.MinMsat, e.MaxMsat)
-	addr := doc.Address(e)
+	addr := e.Address()
 	res := PayResponse{
 		Tag:         "payRequest",
-		Callback:    strings.TrimRight(doc.BaseURL, "/") + "/lnurlp/" + e.Name + "/callback",
+		Callback:    strings.TrimRight(e.BaseURL, "/") + "/lnurlp/" + e.Name + "/callback",
 		MinSendable: min,
 		MaxSendable: max,
 		Metadata:    Metadata(addr, e.DisplayName),
@@ -126,7 +130,8 @@ type VerifyResponse struct {
 
 // CallbackRequest is what edge validated and forwards to core.
 type CallbackRequest struct {
-	Identity   string `json:"identity"`
+	Identity   string `json:"identity"` // the name
+	Domain     string `json:"domain"`   // the domain the request came in for
 	AmountMsat int64  `json:"amount_msat"`
 	Comment    string `json:"comment,omitempty"`
 	PayerData  string `json:"payer_data,omitempty"`

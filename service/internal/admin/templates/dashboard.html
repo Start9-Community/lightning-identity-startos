@@ -1,17 +1,16 @@
 {{template "head" .}}
-{{if not .Domain}}<div class="card"><p class="bad">No primary domain is set. Run <b>Set Primary Domain</b> in StartOS; until then no Lightning Address, NIP-05 name or NWC connection can resolve.</p></div>{{end}}
+{{if not .Domains}}<div class="card"><p class="bad">This service has no public domain yet. Add one to the <b>Public</b> interface in StartOS; until then no Lightning Address, NIP-05 name or NWC connection can resolve, and no identity can be added.</p></div>{{end}}
 {{if .Problems}}<div class="card"><h2>Needs attention</h2>
 {{range .Problems}}<p class="warn">{{.}}</p>{{end}}
 <p class="mut">Details are on the <a href="/system">System</a> page.</p></div>{{end}}
 
 <div class="card"><div class="head"><h2>Identities</h2><a class="btn" href="/identities/new">Add identity</a></div>
-{{if .Identities}}<table><tr><th>Name</th><th>Address</th><th>Balance</th><th>NIP-05</th></tr>
-{{range .Identities}}<tr><td><a href="/identities/{{.ID}}">{{.Name}}</a>{{if .Disabled}} <span class="mut">(disabled)</span>{{end}}</td>
-<td class="mono">{{.Name}}@{{$.Domain}}</td>
+{{if .Identities}}<table><tr><th>Address</th><th>Balance</th><th>NIP-05</th></tr>
+{{range .Identities}}<tr><td><a class="mono" href="/identities/{{.ID}}">{{.Address}}</a>{{if .Disabled}} <span class="mut">(disabled)</span>{{end}}{{if index $.Stranded .ID}} <span class="bad">(domain not served)</span>{{end}}</td>
 <td>{{with index $.Balances .ID}}{{if lt .Available 0}}<span class="bad">{{msat .Available}}</span>{{else}}{{msat .Available}}{{end}}{{end}}</td>
 <td>{{if .NIP05Enabled}}<span class="ok">on</span>{{else}}<span class="mut">off</span>{{end}}</td></tr>{{end}}</table>
 <p class="mut">Balances total {{msat .TotalMsat}}. They are ledger positions, not channel funds; <b>Liquidity</b> below shows what the node can actually send.</p>
-{{else}}<p class="mut">No identities yet. An identity is a name on your domain: a Lightning Address, optionally a NIP-05 name, and a wallet your Nostr apps can connect to.</p>{{end}}
+{{else}}<p class="mut">No identities yet. An identity is a name on one of your domains: a Lightning Address, optionally a NIP-05 name, and a wallet your Nostr apps can connect to.</p>{{end}}
 </div>
 
 <div class="card"><h2>Liquidity</h2>

@@ -9,7 +9,7 @@
 
 ## What it gives you on StartOS
 
-Two interfaces. The **Public** interface is the one you put a domain on: it answers Lightning Address lookups, NIP-05 lookups and hosts a small Nostr relay, and it holds no keys or credentials. The **Admin UI** is where you manage identities; keep it on your LAN or Tor.
+Two interfaces. The **Public** interface is the one you put a domain on (or several): it answers Lightning Address lookups, NIP-05 lookups and hosts a small Nostr relay, and it holds no keys or credentials. The **Admin UI** is where you manage identities; keep it on your LAN or Tor.
 
 Everything is paid into your own LND. Sending from it over Nostr Wallet Connect is off until you turn it on with the **Authorize Sending** action, where you also set two hard caps — per payment and per 24 hours — that a separate guard process enforces inside LND on every payment this service makes, so no app and no bug in this service can exceed them. Payments you make from other wallets on the same node are unaffected; the caps bound this service, not your node.
 
@@ -18,13 +18,14 @@ Everything is paid into your own LND. Sending from it over Nostr Wallet Connect 
 Install LND first and unlock it. Then:
 
 1. Complete the **Set Admin Password** task and copy the password it shows. It is not shown again; run **Set Admin Password** again from the Actions list to get a new one.
-2. Open the **Public** interface, add a **public domain** (for example `yourdomain.com`, or a subdomain `pay.yourdomain.com`) and let the certificate be issued.
-3. Complete the **Set Primary Domain** task and pick that domain.
-4. Open the **Admin UI**, sign in with the password, and click **Add identity**. Enter the name you want before the `@`, and your Nostr public key (npub) if you want NIP-05 for that name.
+2. Open the **Public** interface, add a **public domain** (for example `yourdomain.com`, or a subdomain `pay.yourdomain.com`) and let the certificate be issued. The service restarts, and its **Public domains** health check lists the domain; until you have added one, that check tells you to.
+3. Open the **Admin UI**, sign in with the password, and click **Add identity**. Enter the name you want before the `@`, choose the domain after it if you have more than one, and add your Nostr public key (npub) if you want NIP-05 for that name.
 
 Your Lightning Address is now `name@yourdomain` and, with an npub set, the same text works as your NIP-05 in Nostr clients. Add as many identities as you like; each has its own address, its own zap-signing key and its own wallet service key.
 
-If you want a static website on the same domain, run **Upload Site** from the Actions list and choose a `.zip` of your site. It needs an `index.html` at its top level; zipping the site's folder itself is fine. The public interface serves it at `/` straight away, with no restart, while keeping the address endpoints. To change the site, upload again: by default the new archive replaces the old site entirely, or turn on **Keep existing files** to add to it. **Remove Site** takes it down. The archive may be up to 50 MB, with at most 2,000 files and 200 MB unpacked. Hidden files (names starting with a dot, such as `.git` or `.env`) are left out so that zipping a project folder does not publish them; a top-level `.well-known` folder is the exception. Keep your own copy of the site: this service's backups include it, but Remove Site and a replacing upload delete it for good.
+**More than one domain.** Add each further domain to the **Public** interface; the service restarts and serves it. Every identity lives on exactly one domain, which you choose when you create it, so `alice@first.com` and `alice@second.com` are two separate identities with their own balances, keys and connected apps. You can move an identity to another of your domains on its page (its old address stops working), and if you take a domain off the Public interface its identities stay where they are and the Admin UI tells you their addresses no longer resolve, until you add the domain back or move them. Your domains all lead to the same Lightning node, so they are not a way to keep two identities from being linked to each other.
+
+If you want a static website on a domain, run **Upload Site** from the Actions list, pick the domain and choose a `.zip` of your site. Each domain has its own site. It needs an `index.html` at its top level; zipping the site's folder itself is fine. The public interface serves it at `/` straight away, with no restart, while keeping the address endpoints. To change the site, upload again: by default the new archive replaces the old site entirely, or turn on **Keep existing files** to add to it. **Remove Site** takes a domain's site down. The archive may be up to 50 MB, with at most 2,000 files and 200 MB unpacked. Hidden files (names starting with a dot, such as `.git` or `.env`) are left out so that zipping a project folder does not publish them; a top-level `.well-known` folder is the exception. Keep your own copy of the site: this service's backups include it, but Remove Site and a replacing upload delete it for good.
 
 Anything on a public domain gets probed by scanners looking for files such as `/.env` or `/.git/config`. None of that exists here, and an address that asks for more than 20 missing pages in a minute is refused entirely for 10 minutes. You will see one `edge: address blocked` line in the log when that happens, instead of hundreds of `404` lines.
 
@@ -46,7 +47,7 @@ Anything on a public domain gets probed by scanners looking for files such as `/
 
 **Sending.** Run **Authorize Sending** in StartOS, choose the per-payment and 24-hour caps, and save. Within a few seconds the Admin UI dashboard shows sending enabled with the caps in force. Lowering a cap or disabling sending is a click on that dashboard; raising a cap or re-enabling always goes back through the StartOS action. Disabling also revokes the sending credential on your node, so a copy of it is worthless from then on. A payment an app requests is refused if it would exceed the identity's balance, the connection's own budget, the per-payment cap, or what is left of the 24-hour cap, and the app is told which. A payment that has not finished when the app stops waiting is not treated as failed: it shows as pending on the identity's page, its amount stays set aside, and it is marked sent or released once your node knows how it ended. If an app says a payment is "still in flight", do not pay the same invoice again another way until it resolves.
 
-**The relay** at `wss://yourdomain/relay` is not a general relay and you never need to add it to a Nostr client. It carries the wallet traffic between your apps and this service (held in memory for a minute at most, never saved), keeps each identity's wallet-service info event, and stores zap receipts. It accepts nothing else and from no other keys.
+**The relay** at `wss://yourdomain/relay` (the same relay under each of your domains) is not a general relay and you never need to add it to a Nostr client. It carries the wallet traffic between your apps and this service (held in memory for a minute at most, never saved), keeps each identity's wallet-service info event, and stores zap receipts. It accepts nothing else and from no other keys.
 
 **Keys.** Each identity's zap key and wallet key can be rotated from its page. Rotating the wallet key revokes all of that identity's connections, since each connection string names the key.
 
@@ -56,8 +57,7 @@ Anything on a public domain gets probed by scanners looking for files such as `/
 
 ### Actions
 
-- **Set Primary Domain** — choose the domain your addresses live on; run it again if you move to another domain. The service restarts.
 - **Set Admin Password** — generate a new Admin UI password, shown once. The old one stops working.
 - **Authorize Sending** — turn sending on or off and set the per-payment and 24-hour caps (see Sending above).
 - **Rebake Credentials** — restarts the service so it replaces its LND credentials immediately. The ones it held before stop working, and nothing else on your node is affected. Use it after revoking macaroons in LND, after restoring a backup onto a different node, or if you think a credential may have been copied; otherwise credentials renew on their own every hour.
-- **Upload Site** and **Remove Site** — put up, replace or take down the static website (see Getting set up).
+- **Upload Site** and **Remove Site** — put up, replace or take down a domain's static website (see Getting set up).
