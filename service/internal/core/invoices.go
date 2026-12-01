@@ -241,6 +241,10 @@ func (s *Service) Verify(ctx context.Context, hash, identityName, domain string)
 // out until the next reconnect. So open invoices are also checked against
 // LND directly: all of them every ReconcileEvery, and one at once when a
 // wallet asks about it (RefreshInvoice).
+//
+// Both are read once, when a Service is made (New), so that a test may set
+// them before and put them back after without racing the loops that use
+// them.
 var (
 	// ReconcileEvery is how often every open invoice is looked up in LND.
 	ReconcileEvery = 2 * time.Minute
@@ -331,7 +335,7 @@ func (s *Service) reconcilePending(ctx context.Context, cli *lnd.Client) (missed
 		if err != nil {
 			continue
 		}
-		if s.onInvoiceUpdate(ctx, li) && time.Since(time.Unix(int64(li.SettleDate), 0)) > StreamGrace {
+		if s.onInvoiceUpdate(ctx, li) && time.Since(time.Unix(int64(li.SettleDate), 0)) > s.streamGrace {
 			missed++
 		}
 	}
@@ -343,7 +347,7 @@ func (s *Service) reconcilePending(ctx context.Context, cli *lnd.Client) (missed
 // is not delivering, so it is restarted as well.
 func (s *Service) reconcileLoop(ctx context.Context) {
 	for {
-		sleep(ctx, ReconcileEvery)
+		sleep(ctx, s.reconcileEvery)
 		if ctx.Err() != nil {
 			return
 		}

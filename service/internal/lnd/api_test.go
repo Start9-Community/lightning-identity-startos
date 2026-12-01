@@ -207,3 +207,48 @@ func TestBakeAndDeleteUnderARootKey(t *testing.T) {
 		t.Fatalf("delete request: %q", seen[1])
 	}
 }
+
+// Core shares one client between every request and reloads the macaroon
+// before each use, so the credential is replaced while other requests are
+// sending it. Each request must send one credential whole, old or new.
+// Run with -race: the detector is what catches a credential written in
+// place.
+func TestMacaroonReloadWhileRequestsAreInFlight(t *testing.T) {
+	old, renewed := strings.Repeat("ab", 40), strings.Repeat("cd", 48)
+	var mu sync.Mutex
+	var bad []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mac := r.Header.Get("Grpc-Metadata-macaroon"); mac != old && mac != renewed {
+			mu.Lock()
+			bad = append(bad, mac)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := &Client{baseURL: srv.URL, http: srv.Client()}
+	c.SetMacaroonHex(old)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				_, _ = c.GetInfo(ctx)
+			}
+		}()
+	}
+	for i := 0; i < 200; i++ {
+		if i%2 == 0 {
+			c.SetMacaroonHex(renewed)
+		} else {
+			c.SetMacaroonHex(old)
+		}
+	}
+	wg.Wait()
+	if len(bad) > 0 {
+		t.Fatalf("%d request(s) sent a credential that was neither: %q", len(bad), bad[0])
+	}
+}

@@ -22,13 +22,18 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // Client talks to one LND node with one macaroon.
 type Client struct {
-	baseURL  string
-	macaroon string // hex
+	baseURL string
+	// macaroon is the credential as hex. Core shares one client between
+	// every request and reloads the file before each use (Service.LND), so
+	// it is replaced while other requests are reading it: swapped whole,
+	// never written in place.
+	macaroon atomic.Pointer[string]
 	http     *http.Client
 
 	// OnRefused, if set, is called whenever LND refuses this client's
@@ -167,12 +172,20 @@ func (c *Client) LoadMacaroon(path string) error {
 	if err != nil {
 		return fmt.Errorf("read macaroon: %w", err)
 	}
-	c.macaroon = hex.EncodeToString(raw)
+	c.SetMacaroonHex(hex.EncodeToString(raw))
 	return nil
 }
 
 // SetMacaroonHex installs a macaroon given as hex (the guard's bake answer).
-func (c *Client) SetMacaroonHex(h string) { c.macaroon = h }
+func (c *Client) SetMacaroonHex(h string) { c.macaroon.Store(&h) }
+
+// macaroonHex is the credential to send, or "" for none.
+func (c *Client) macaroonHex() string {
+	if p := c.macaroon.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any, timeout time.Duration) error {
 	var rdr io.Reader
@@ -192,8 +205,8 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, tim
 	if err != nil {
 		return err
 	}
-	if c.macaroon != "" {
-		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
+	if mac := c.macaroonHex(); mac != "" {
+		req.Header.Set("Grpc-Metadata-macaroon", mac)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.http.Do(req)
@@ -223,8 +236,8 @@ func (c *Client) stream(ctx context.Context, path string, fn func(json.RawMessag
 	if err != nil {
 		return err
 	}
-	if c.macaroon != "" {
-		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
+	if mac := c.macaroonHex(); mac != "" {
+		req.Header.Set("Grpc-Metadata-macaroon", mac)
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
