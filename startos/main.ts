@@ -5,6 +5,7 @@ import {
   gRPCPort as lndGrpcPort,
   restPort as lndRestPort,
 } from 'lnd-startos/startos/interfaces'
+import { credentialsHealth } from './credentials'
 import { hostOf, publicDomains } from './domains'
 import { storeJson } from './fileModels/store.json'
 import { i18n } from './i18n'
@@ -171,17 +172,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
         ready: {
           display: i18n('Credentials'),
-          fn: () =>
-            sdk.healthCheck.runHealthScript(
-              ['test', '-s', '/credentials/recv.macaroon'],
-              guardSub,
-              {
-                errorMessage: i18n(
-                  'Waiting for LND to unlock so the guard can bake the receive credential',
-                ),
-                message: () => i18n('Receive credential baked'),
-              },
-            ),
+          // What is baked, and whether sending is off, on, or authorized
+          // but not working: see credentials.ts.
+          fn: () => credentialsHealth(),
           gracePeriod: 60_000,
         },
         requires: ['prepare'],

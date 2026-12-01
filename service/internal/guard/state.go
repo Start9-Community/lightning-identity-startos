@@ -158,7 +158,10 @@ func (g *Guard) applyAuthorization() {
 	}
 	now := time.Now()
 	g.stateMu.Lock()
-	defer g.stateMu.Unlock()
+	defer func() {
+		g.stateMu.Unlock()
+		g.refreshSpendStatus()
+	}()
 	for _, id := range g.state.Applied {
 		if id == a.ID {
 			_ = os.Remove(g.authPath())
@@ -233,6 +236,7 @@ func (g *Guard) DisableSending() error {
 	err := g.saveStateLocked()
 	g.spendRevokeOwed = true
 	g.stateMu.Unlock()
+	g.refreshSpendStatus()
 	g.dropSpendCredential()
 	select {
 	case g.kick <- struct{}{}:
@@ -246,6 +250,5 @@ func (g *Guard) dropSpendCredential() {
 	g.update(func(s *Status) {
 		s.SpendExpires = time.Time{}
 		s.SpendCaveats = nil
-		s.SendingEnabled = false
 	})
 }

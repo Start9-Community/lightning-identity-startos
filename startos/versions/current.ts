@@ -1,25 +1,65 @@
-import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
+import { VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.1:0',
+  version: '0.1.2:0',
   releaseNotes: {
-    en_US:
-      'Several public domains. Every domain on the Public interface is now served, and each identity lives on one of them, so the same name on two domains is two identities. Each domain can have its own static site, and Upload Site and Remove Site ask which one. The Set Primary Domain action is gone: you choose the domain when you add an identity. Your existing identities and site stay on the domain they were on.',
-    es_ES:
-      'Varios dominios públicos. Ahora se sirve cada dominio de la interfaz «Público» y cada identidad vive en uno de ellos, de modo que el mismo nombre en dos dominios son dos identidades. Cada dominio puede tener su propio sitio estático, y Subir sitio y Eliminar sitio preguntan cuál. La acción Establecer dominio principal desaparece: el dominio se elige al añadir una identidad. Sus identidades y su sitio actuales permanecen en el dominio en el que estaban.',
-    de_DE:
-      'Mehrere öffentliche Domains. Jede Domain der Schnittstelle „Öffentlich“ wird jetzt bedient, und jede Identität liegt auf genau einer davon; derselbe Name auf zwei Domains sind also zwei Identitäten. Jede Domain kann ihre eigene statische Website haben, und „Website hochladen“ und „Website entfernen“ fragen, für welche. Die Aktion „Primäre Domain festlegen“ entfällt: Die Domain wird beim Anlegen einer Identität gewählt. Ihre bestehenden Identitäten und Ihre Website bleiben auf der Domain, auf der sie waren.',
-    pl_PL:
-      'Wiele domen publicznych. Obsługiwana jest teraz każda domena interfejsu „Publiczny”, a każda tożsamość działa w jednej z nich, więc ta sama nazwa w dwóch domenach to dwie tożsamości. Każda domena może mieć własną statyczną witrynę, a akcje „Prześlij witrynę” i „Usuń witrynę” pytają, której dotyczą. Akcja „Ustaw domenę główną” została usunięta: domenę wybiera się przy dodawaniu tożsamości. Dotychczasowe tożsamości i witryna pozostają w domenie, w której były.',
-    fr_FR:
-      "Plusieurs domaines publics. Chaque domaine de l'interface « Public » est désormais servi, et chaque identité vit sur l'un d'eux : le même nom sur deux domaines correspond donc à deux identités. Chaque domaine peut avoir son propre site statique, et « Téléverser le site » et « Supprimer le site » demandent lequel. L'action « Définir le domaine principal » disparaît : le domaine se choisit à l'ajout d'une identité. Vos identités et votre site existants restent sur le domaine où ils se trouvaient.",
+    en_US: `First release on the community registry.
+
+- Lightning Addresses and NIP-05 names: any number of name@yourdomain on your LND node, with zap receipts.
+- Nostr Wallet Connect, with permissions and a budget for each connection.
+- A wallet with its own balance for each identity.
+- Sending is off until you authorize it, then capped inside LND.
+- One or more public domains, each with its own site.
+- A built-in Nostr relay. No credentials in the process that faces the internet.
+
+New since the betas: the Credentials health check says where sending stands, and the Admin UI shows payment hashes.`,
+    es_ES: `Primera versión en el registro de la comunidad.
+
+- Lightning Addresses y nombres NIP-05: tantas direcciones nombre@sudominio como quiera en su nodo LND, con recibos de zap.
+- Nostr Wallet Connect, con permisos y presupuesto por conexión.
+- Un monedero con saldo propio por identidad.
+- Los envíos están desactivados hasta que los autorice, y después limitados dentro de LND.
+- Uno o varios dominios públicos, cada uno con su sitio.
+- Un relay de Nostr integrado. Ninguna credencial en el proceso expuesto a internet.
+
+Novedades desde las betas: la comprobación «Credenciales» indica el estado de los envíos, y la interfaz de administración muestra los hashes de pago.`,
+    de_DE: `Erste Veröffentlichung in der Community-Registry.
+
+- Lightning Addresses und NIP-05-Namen: beliebig viele Adressen name@ihredomain auf Ihrem LND-Node, mit Zap-Belegen.
+- Nostr Wallet Connect, mit Berechtigungen und Budget je Verbindung.
+- Ein Wallet mit eigenem Guthaben je Identität.
+- Senden ist deaktiviert, bis Sie es autorisieren, und danach innerhalb von LND begrenzt.
+- Eine oder mehrere öffentliche Domains, jede mit eigener Website.
+- Ein integriertes Nostr-Relay. Keine Zugangsdaten im öffentlich erreichbaren Prozess.
+
+Neu seit den Betas: Die Prüfung „Zugangsdaten“ zeigt den Stand des Sendens, und die Admin-Oberfläche zeigt Zahlungs-Hashes.`,
+    pl_PL: `Pierwsze wydanie w rejestrze społeczności.
+
+- Lightning Addresses i nazwy NIP-05: dowolna liczba adresów nazwa@twojadomena na węźle LND, z potwierdzeniami zapów.
+- Nostr Wallet Connect, z uprawnieniami i budżetem dla każdego połączenia.
+- Portfel z własnym saldem dla każdej tożsamości.
+- Wysyłanie jest wyłączone do czasu autoryzacji, a potem ograniczone wewnątrz LND.
+- Jedna lub kilka domen publicznych, każda z własną witryną.
+- Wbudowany przekaźnik Nostr. Żadnych poświadczeń w procesie wystawionym do internetu.
+
+Nowości od wersji beta: kontrola „Poświadczenia” pokazuje stan wysyłania, a panel administracyjny pokazuje hashe płatności.`,
+    fr_FR: `Première version dans le registre communautaire.
+
+- Lightning Addresses et noms NIP-05 : autant d'adresses nom@votredomaine que souhaité sur votre nœud LND, avec reçus de zap.
+- Nostr Wallet Connect, avec permissions et budget par connexion.
+- Un portefeuille avec son propre solde par identité.
+- Les envois sont désactivés jusqu'à votre autorisation, puis plafonnés au sein de LND.
+- Un ou plusieurs domaines publics, chacun avec son site.
+- Un relais Nostr intégré. Aucun identifiant dans le processus exposé à Internet.
+
+Nouveautés depuis les bêtas : le contrôle « Identifiants » indique où en sont les envois, et l'interface d'administration affiche les hashes de paiement.`,
   },
-  // Nothing to do on the way up: identities and a site from 0.1.0 are put
-  // on the domain they were on when the service starts (docs/design.md
-  // § 16.6), which also covers a restore of an older backup. There is no way
-  // back: 0.1.0 keys identities by name alone and reads a single site/.
+  // Nothing on disk differs from 0.1.1:0 (the health check is the package's
+  // own code and the payment hashes were always stored), so there is nothing
+  // to do in either direction. The way back stops there: v0.1.1_0.ts keeps
+  // `down` impossible.
   migrations: {
     up: async () => {},
-    down: IMPOSSIBLE,
+    down: async () => {},
   },
 })

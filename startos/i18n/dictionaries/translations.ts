@@ -72,6 +72,10 @@ export default {
     71: '${domain} no es un dominio de la interfaz «Público».',
     72: 'Dominios públicos',
     73: 'Añada un dominio público a la interfaz «Público». Hasta entonces no se puede resolver ninguna Lightning Address, ningún nombre NIP-05 ni ninguna conexión de monedero.',
+    74: 'Credencial de recepción generada. Los envíos están desactivados.',
+    75: 'Credenciales de recepción y de gasto generadas. Los envíos están activados.',
+    76: 'La recepción funciona, pero los envíos no: están autorizados, pero la comprobación de límites del guardián no está registrada en LND, por lo que se rechaza cada pago. Consulte la página Sistema de la interfaz de administración.',
+    77: 'La recepción funciona, pero los envíos no: están autorizados, pero la credencial de gasto no se ha generado, por lo que se rechaza cada pago. Consulte la página Sistema de la interfaz de administración.',
   },
   de_DE: {
     0: 'Senden autorisieren',
@@ -144,6 +148,10 @@ export default {
     71: '${domain} ist keine Domain der Schnittstelle „Öffentlich“.',
     72: 'Öffentliche Domains',
     73: 'Fügen Sie der Schnittstelle „Öffentlich“ eine öffentliche Domain hinzu. Bis dahin kann keine Lightning Address, kein NIP-05-Name und keine Wallet-Verbindung aufgelöst werden.',
+    74: 'Empfangs-Zugangsdaten erzeugt. Senden ist deaktiviert.',
+    75: 'Empfangs- und Ausgabe-Zugangsdaten erzeugt. Senden ist aktiviert.',
+    76: 'Empfangen funktioniert, Senden jedoch nicht: Es ist autorisiert, aber die Obergrenzen-Prüfung des Guards ist nicht bei LND registriert, sodass jede Zahlung abgelehnt wird. Siehe die Seite „System“ der Admin-Oberfläche.',
+    77: 'Empfangen funktioniert, Senden jedoch nicht: Es ist autorisiert, aber die Ausgabe-Zugangsdaten wurden nicht erzeugt, sodass jede Zahlung abgelehnt wird. Siehe die Seite „System“ der Admin-Oberfläche.',
   },
   pl_PL: {
     0: 'Autoryzuj wysyłanie',
@@ -216,6 +224,10 @@ export default {
     71: '${domain} nie jest domeną interfejsu „Publiczny”.',
     72: 'Domeny publiczne',
     73: 'Należy dodać domenę publiczną do interfejsu „Publiczny”. Do tego czasu nie można rozwiązać żadnego adresu Lightning Address, żadnej nazwy NIP-05 ani żadnego połączenia z portfelem.',
+    74: 'Poświadczenie do odbierania wygenerowane. Wysyłanie jest wyłączone.',
+    75: 'Poświadczenia do odbierania i do wydawania wygenerowane. Wysyłanie jest włączone.',
+    76: 'Odbieranie działa, ale wysyłanie nie: jest autoryzowane, lecz kontrola limitów strażnika nie jest zarejestrowana w LND, więc każda płatność jest odrzucana. Szczegóły na stronie „System” panelu administracyjnego.',
+    77: 'Odbieranie działa, ale wysyłanie nie: jest autoryzowane, lecz poświadczenie do wydawania nie zostało wygenerowane, więc każda płatność jest odrzucana. Szczegóły na stronie „System” panelu administracyjnego.',
   },
   fr_FR: {
     0: 'Autoriser les envois',
@@ -288,5 +300,9 @@ export default {
     71: "${domain} n'est pas un domaine de l'interface « Public ».",
     72: 'Domaines publics',
     73: "Ajoutez un domaine public à l'interface « Public ». D'ici là, aucune Lightning Address, aucun nom NIP-05 et aucune connexion de portefeuille ne peuvent être résolus.",
+    74: 'Identifiant de réception généré. Les envois sont désactivés.',
+    75: 'Identifiants de réception et de dépense générés. Les envois sont activés.',
+    76: "La réception fonctionne, mais pas les envois : ils sont autorisés, mais le contrôle des plafonds du gardien n'est pas enregistré auprès de LND, si bien que chaque paiement est refusé. Voir la page Système de l'interface d'administration.",
+    77: "La réception fonctionne, mais pas les envois : ils sont autorisés, mais l'identifiant de dépense n'a pas été généré, si bien que chaque paiement est refusé. Voir la page Système de l'interface d'administration.",
   },
 } satisfies Record<string, LangDict>

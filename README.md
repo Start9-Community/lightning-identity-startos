@@ -218,12 +218,14 @@ Every domain on the Public interface that StartOS serves over TLS is a domain of
 
 | Check  | Daemon | Displayed as       | Method                                                    |
 | ------ | ------ | ------------------ | --------------------------------------------------------- |
-| guard  | guard  | Credentials        | `test -s /credentials/recv.macaroon` (grace 60 s)         |
+| guard  | guard  | Credentials        | `recv.macaroon`, `spend.macaroon` and the guard's `status.json` in `credentials/` (grace 60 s); see below |
 | core   | core   | Admin UI           | port 8081 listening                                       |
 | edge   | edge   | Public endpoints   | port 8080 listening                                       |
 | domains | —     | Public domains     | the Public interface's TLS domains: lists them, or shows a waiting state telling the operator to add one |
 
-Credentials red with the others green means LND is locked or unreachable: the guard's `status.json` (in `credentials/`, also on the Admin UI's System page, with a summary on the dashboard) names the state and the last error. Public endpoints green does not mean invoices work; `core`'s log does.
+Credentials says what the guard has baked and where sending stands: "Receive credential baked. Sending is off." (the default), "Receive and spend credentials baked. Sending is on.", or, in red, that sending is authorized but every payment is being refused, because the guard's caps check is not registered with LND or the spend credential is not baked. That last state is reported only if it lasts five seconds, since the guard passes through it at every start. Receiving is unaffected by it.
+
+Credentials red with "Waiting for LND to unlock" and the others green means LND is locked or unreachable: the guard's `status.json` (in `credentials/`, also on the Admin UI's System page, with a summary on the dashboard) names the state and the last error. Public endpoints green does not mean invoices work; `core`'s log does.
 
 ## Backups and Restore
 

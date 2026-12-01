@@ -71,6 +71,10 @@ const dict = {
   '${domain} is not a domain of the Public interface.': 71,
   'Public domains': 72,
   'Add a public domain to the Public interface. Until then no Lightning Address, NIP-05 name or wallet connection can resolve.': 73,
+  'Receive credential baked. Sending is off.': 74,
+  'Receive and spend credentials baked. Sending is on.': 75,
+  "Receiving works, but sending does not: it is authorized, yet the guard's caps check is not registered with LND, so every payment is refused. See the System page of the Admin UI.": 76,
+  'Receiving works, but sending does not: it is authorized, yet the spend credential has not been baked, so every payment is refused. See the System page of the Admin UI.': 77,
 } as const
 
 /**

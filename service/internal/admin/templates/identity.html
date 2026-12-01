@@ -63,14 +63,20 @@
 </div>
 
 <div class="card"><h2>Recent payments</h2>
-{{if .Payments}}<table><tr><th>Created</th><th>Amount</th><th>Fee</th><th>State</th><th>Description</th></tr>
-{{range .Payments}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}</td><td>{{msat .FeeMsat}}</td><td>{{if eq .State "settled"}}<span class="ok">settled</span>{{if .Internal}} <span class="mut">(internal)</span>{{end}}{{else if eq .State "failed"}}<span class="bad">failed</span> <span class="mut">{{.FailureReason}}</span>{{else}}{{.State}}{{end}}</td><td>{{.Description}}</td></tr>{{end}}</table>
+{{if .Payments}}<table><tr><th>Created</th><th>Amount</th><th>Fee</th><th>State</th><th>Description</th><th>Payment hash</th></tr>
+{{range .Payments}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}</td><td>{{msat .FeeMsat}}</td><td>{{if eq .State "settled"}}<span class="ok">settled</span>{{if .Internal}} <span class="mut">(internal)</span>{{end}}{{else if eq .State "failed"}}<span class="bad">failed</span> <span class="mut">{{.FailureReason}}</span>{{else}}{{.State}}{{end}}</td><td>{{.Description}}</td><td>{{template "hash" .PaymentHash}}</td></tr>{{end}}</table>
 {{else}}<p class="mut">Nothing yet.</p>{{end}}
 </div>
 
 <div class="card"><h2>Recent invoices</h2>
-{{if .Invoices}}<table><tr><th>Created</th><th>Amount</th><th>Source</th><th>State</th><th>Comment</th><th>Receipt</th></tr>
-{{range .Invoices}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}</td><td>{{.Source}}</td><td>{{if eq .State "settled"}}<span class="ok">settled</span>{{else}}{{.State}}{{end}}</td><td>{{.Comment}}</td><td>{{if .ReceiptID}}{{len .ReceiptRelays}} relays{{else if .ZapRequest}}pending{{else}}—{{end}}</td></tr>{{end}}</table>
+{{if .Invoices}}<table><tr><th>Created</th><th>Amount</th><th>Source</th><th>State</th><th>Comment</th><th>Receipt</th><th>Payment hash</th></tr>
+{{range .Invoices}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}</td><td>{{.Source}}</td><td>{{if eq .State "settled"}}<span class="ok">settled</span>{{else}}{{.State}}{{end}}</td><td>{{.Comment}}</td><td>{{if .ReceiptID}}{{len .ReceiptRelays}} relays{{else if .ZapRequest}}pending{{else}}—{{end}}</td><td>{{template "hash" .PaymentHash}}</td></tr>{{end}}</table>
 {{else}}<p class="mut">Nothing yet.</p>{{end}}
 </div>
 {{template "foot" .}}
+
+{{/* A payment hash, whole but shown cut short. The page runs no script, so
+     there is no copy button: the text is all there, one click selects all
+     of it, and what is copied is the full hash, not what fits in the
+     column. The title shows it on hover. */}}
+{{define "hash"}}<span class="mono hash" title="{{.}}">{{.}}</span>{{end}}
