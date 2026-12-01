@@ -1,7 +1,10 @@
 package guard
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +51,54 @@ func TestReservationsSurviveRestart(t *testing.T) {
 	if got := g2.spentLocked(time.Now()); got != 55_000 {
 		t.Fatalf("spent after expiry = %d, want 55000", got)
 	}
+}
+
+func TestPublishedSendingPolicy(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(dir, "g.sock")}
+	g, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPublished := func(g *Guard, enabled bool) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(g.cfg.CredentialsDir, "status.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st Status
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.SendingEnabled != enabled {
+			t.Fatalf("published sending policy = %v, want %v", st.SendingEnabled, enabled)
+		}
+	}
+	assertPublished(g, false)
+	for i, enabled := range []bool{true, false, true} {
+		a := Authorization{ID: strconv.Itoa(i), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), Enabled: enabled, MaxPaymentMsat: 60_000, Max24hMsat: 120_000}
+		raw, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(g.authPath(), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g.applyAuthorization()
+		assertPublished(g, enabled)
+		g.setMiddleware(false)
+		g.dropSpendCredential()
+		assertPublished(g, enabled)
+		g, err = New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertPublished(g, enabled)
+	}
+	if err := g.DisableSending(); err != nil {
+		t.Fatal(err)
+	}
+	assertPublished(g, false)
 }
 
 // The middleware's own check of a spend credential: the latch, then the

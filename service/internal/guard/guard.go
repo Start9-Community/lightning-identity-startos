@@ -129,6 +129,7 @@ type Status struct {
 	ReceiveCaveats []string  `json:"receive_caveats,omitempty"`
 	ReceiveMethods []string  `json:"receive_methods"`
 
+	// SendingEnabled reports applied policy, independent of LND and credential availability.
 	SendingEnabled       bool      `json:"sending_enabled"`
 	MiddlewareRegistered bool      `json:"middleware_registered"`
 	MaxPaymentMsat       int64     `json:"max_payment_msat"`
@@ -189,6 +190,7 @@ func New(cfg Config) (*Guard, error) {
 	if err := g.loadState(); err != nil {
 		return nil, err
 	}
+	g.refreshSpendStatus()
 	return g, nil
 }
 
@@ -620,7 +622,6 @@ func (g *Guard) bakeSpend(ctx context.Context, cli *lnd.Client, nonce string) er
 		s.SpendBakedAt = time.Now().UTC()
 		s.SpendExpires = expires.UTC()
 		s.SpendCaveats = caveats
-		s.SendingEnabled = true
 	})
 	return nil
 }

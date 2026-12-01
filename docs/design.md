@@ -538,7 +538,9 @@ The guard has always written a `status.json` beside the credentials for health c
 
 Failing, not a milder state, for the fourth: the operator turned sending on and nothing can be sent, which is what the Admin UI already lists under Needs attention. The guard passes through that state for a moment at every start and whenever sending is authorized (receive credential first, then the caps check, then the spend credential), and a poll that lands there would show a fault until the next poll half a minute later. So a not-ready verdict is looked at again after five seconds and reported only if it has held.
 
-This change is the package's code only. The logic was exercised against files in each of these states with a throwaway script, since the repository has no test runner for the package's TypeScript; that is a gap, and the next change of this kind should bring one.
+The guard publishes its applied sending policy when it loads and whenever it changes, independently of LND reachability and credential baking. A health check reading the file must not need a socket status request to learn that sending was authorized. Credential creation and removal do not change this policy.
+
+The package's check was exercised against files in each of these states with a throwaway script, since the repository has no test runner for the package's TypeScript; that is a gap, and the next change of this kind should bring one.
 
 The version graph now lists 0.1.1:0 beside the current version, so that going back from 0.1.2:0 to 0.1.1:0 is allowed (nothing on disk differs) while going back past 0.1.1:0 stays impossible.
 
