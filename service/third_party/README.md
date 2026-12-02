@@ -15,9 +15,8 @@ by the changes listed below; `docs/design.md` § 17.4 says why they exist.
 
 ## Changes
 
-Both fix data races that `go test -race` reports. Neither changes an API.
-`internal/relay/churn_test.go` fails under `-race` without either, and
-without any one of the locks they add.
+`internal/relay/churn_test.go` covers the subscription-list and
+connection-field locks under `-race`.
 
 - **khatru: the subscription list** (`relay.go`, `listener.go`,
   `get-started.go`). An event was sent to the matching subscriptions by
@@ -34,6 +33,10 @@ without any one of the locks they add.
   a common lock. Those accesses now take `connMu`. Code outside the library
   that reads the two exported fields is not covered; nothing in this service
   does.
+- **go-nostr: publish acknowledgment** (`relay.go`). The read loop hands
+  the acknowledgment to the publisher through a buffered channel. A
+  connection that ends without acknowledging the event is not counted as
+  accepting it (`TestPublishRequiresRelayAcknowledgment`).
 
 `git log -p -- service/third_party` shows the copies as released and then
 these changes on their own.

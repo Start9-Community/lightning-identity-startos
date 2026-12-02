@@ -360,49 +360,47 @@ func (r *Relay) Auth(ctx context.Context, sign func(event *Event) error) error {
 	return r.publish(ctx, authEvent.ID, &AuthEnvelope{Event: authEvent})
 }
 
+// A nil error requires an affirmative acknowledgment from the relay.
 func (r *Relay) publish(ctx context.Context, id string, env Envelope) error {
-	var err error
-	var cancel context.CancelFunc
-
 	if _, ok := ctx.Deadline(); !ok {
-		// if no timeout is set, force it to 7 seconds
-		ctx, cancel = context.WithTimeoutCause(ctx, 7*time.Second, fmt.Errorf("given up waiting for an OK"))
-		defer cancel()
-	} else {
-		// otherwise make the context cancellable so we can stop everything upon receiving an "OK"
-		ctx, cancel = context.WithCancel(ctx)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 7*time.Second)
 		defer cancel()
 	}
 
-	// listen for an OK callback
-	gotOk := false
+	ack := make(chan error, 1)
 	r.okCallbacks.Store(id, func(ok bool, reason string) {
-		gotOk = true
+		var err error
 		if !ok {
 			err = fmt.Errorf("msg: %s", reason)
 		}
-		cancel()
+		select {
+		case ack <- err:
+		default:
+		}
 	})
 	defer r.okCallbacks.Delete(id)
 
-	// publish event
 	envb, _ := env.MarshalJSON()
 	if err := <-r.Write(envb); err != nil {
 		return err
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			// this will be called when we get an OK or when the context has been canceled
-			if gotOk {
-				return err
-			}
-			return ctx.Err()
-		case <-r.connectionContext.Done():
-			// this is caused when we lose connectivity
-			return err
-		}
+	var err error
+	select {
+	case err := <-ack:
+		return err
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-r.connectionContext.Done():
+		err = fmt.Errorf("relay connection closed before acknowledgment: %w", context.Cause(r.connectionContext))
+	}
+	// A queued acknowledgment takes precedence over cancellation.
+	select {
+	case received := <-ack:
+		return received
+	default:
+		return err
 	}
 }
 

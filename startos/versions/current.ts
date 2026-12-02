@@ -54,10 +54,7 @@ Nowości od wersji beta: kontrola „Poświadczenia” pokazuje stan wysyłania,
 
 Nouveautés depuis les bêtas : le contrôle « Identifiants » indique où en sont les envois, l'interface d'administration affiche les hashes de paiement, et de rares erreurs de synchronisation sont corrigées.`,
   },
-  // Nothing on disk differs from 0.1.2:0: the fixes are in the service's
-  // code and in the copies of khatru and go-nostr it is built from. So there
-  // is nothing to do in either direction, and going back to 0.1.2:0 is
-  // allowed; v0.1.1_0.ts still stops the way back there.
+  // Data is compatible back to 0.1.1:0, the multi-domain format.
   migrations: {
     up: async () => {},
     down: async () => {},

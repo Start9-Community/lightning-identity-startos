@@ -11,11 +11,9 @@ There is no upstream: `service/` in this repository is the application and
    for a first build, but a release must not depend on that.
 2. Bump `version` and write `releaseNotes` in `startos/versions/current.ts`
    (`<app semver>:<package rev>`). A package-only change bumps the rev; a
-   service change bumps the semver and the rev resets to 0. Before
-   overwriting `current.ts`, keep the released version as its own file
-   (`v0.1.1_0.ts`) and list it under `other` in `versions/index.ts`: that is
-   what lets the new version's `down` say whether going back to it is safe,
-   while an older step stays `IMPOSSIBLE`.
+   service change bumps the semver and the rev resets to 0. Keep the
+   rollback boundary at `v0.1.1_0.ts`: versions below it cannot read
+   the multi-domain data.
 3. Add a migration only when on-disk data changes: `core.db` is bbolt with
    JSON values and tolerates added fields; a renamed bucket or a changed
    `edge.json` shape needs one. The package's own code cannot open

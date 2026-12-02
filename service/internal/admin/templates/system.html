@@ -1,7 +1,7 @@
 {{template "head" .}}
 <p class="back"><a href="/">← Dashboard</a></p>
 <div class="card"><h2>Public endpoints</h2>
-{{if .Domains}}<table><tr><th>Domain</th><th>Lightning Addresses</th><th>LNURL and NIP-05</th><th>Relay</th></tr>
+{{if .Endpoints}}<table><tr><th>Domain</th><th>Lightning Addresses</th><th>LNURL and NIP-05</th><th>Relay</th></tr>
 {{range .Endpoints}}<tr><td>{{.Domain}}</td>
 <td class="mono">name@{{.Domain}}</td>
 <td class="mono">{{.BaseURL}}/.well-known/…</td>

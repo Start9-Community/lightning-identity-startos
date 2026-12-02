@@ -161,8 +161,6 @@ func TestDomainsInTheAdminUI(t *testing.T) {
 	if strings.Contains(dash, "<th>Name</th>") {
 		t.Error("the list still has a separate name column")
 	}
-	// The header names no domain, so the login page shows none to someone
-	// who has not signed in.
 	stranger := &adminOn{t: t, srv: a.srv}
 	login := stranger.page("/login")
 	for _, d := range []string{"a.example", "b.example", "2 domains"} {
@@ -252,6 +250,10 @@ func TestDomainsInTheAdminUI(t *testing.T) {
 func TestOneDomainOrNoneInTheAdminUI(t *testing.T) {
 	a := newAdminOn(t, t.TempDir(), "pay.example")
 	defer a.svc.Close()
+	stranger := &adminOn{t: t, srv: a.srv}
+	if strings.Contains(stranger.page("/login"), "pay.example") {
+		t.Error("the login page shows the public domain")
+	}
 	form := a.page("/identities/new")
 	if !strings.Contains(form, `<option value="pay.example" selected>pay.example</option>`) || strings.Contains(form, `<option value="" selected disabled>`) {
 		t.Errorf("one domain: the form does not start on it")
