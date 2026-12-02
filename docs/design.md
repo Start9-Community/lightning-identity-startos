@@ -560,7 +560,7 @@ The proposal is applied as it was written. The policy is published when the guar
 
 What the socket answers was always the policy, so the Admin UI is unchanged; the file now says the same thing.
 
-### 17.4 What the race detector finds (2026-12-01)
+### 17.4 What the race detector finds (2026-12-01, 0.1.3:0)
 
 `go test -race ./...` had never been run clean. It reports five places where two goroutines touch the same memory without ordering, in three groups. None has been seen to cause a fault on the node; each is a Go data race, which the language does not promise to survive.
 
@@ -577,6 +577,8 @@ What the socket answers was always the policy, so the Admin UI is unchanged; the
 Both libraries are in maintenance mode, so the fix is carried here. The service is built from copies of the two (`service/third_party`, khatru v0.19.1 and go-nostr v0.52.3): only the packages it builds or tests, each file as released, through `replace` lines in `go.mod`. The changes to them, listed in that folder's README, are about forty lines: a lock of its own for each relay's subscription list, with events sent from a copy taken under it, and a lock for the two connection fields. A copy in the repository was chosen over forks elsewhere so that everything the build uses can be read in one place, and the copies went in unchanged first, so the fix can be read on its own. The fixes are also offered upstream.
 
 `internal/relay/churn_test.go` opens and closes subscriptions and connections while events are broadcast. Under `-race` it gives eight or nine reports against the released libraries, none against the copies, and fails again when any one of the five locks is taken out. Five full runs of the suite under `-race` are clean.
+
+These fixes are 0.1.3:0, a new app version since they change the service. Nothing on disk changes, so going back to 0.1.2:0 is allowed, and the version graph keeps 0.1.2:0 beside 0.1.1:0 for it.
 
 *The successor library, `fiatjaf.com/nostr`* (read at `26892fc`, 2026-11-09, with `fiatjaf.com/lib` v0.3.7; untagged, Go 1.25). Its author calls it the much improved version of both, and it was checked as a way out before patching. It is not one yet:
 
