@@ -161,8 +161,14 @@ func TestDomainsInTheAdminUI(t *testing.T) {
 	if strings.Contains(dash, "<th>Name</th>") {
 		t.Error("the list still has a separate name column")
 	}
-	if !strings.Contains(dash, "2 domains") {
-		t.Error("the header does not say how many domains there are")
+	// The header names no domain, so the login page shows none to someone
+	// who has not signed in.
+	stranger := &adminOn{t: t, srv: a.srv}
+	login := stranger.page("/login")
+	for _, d := range []string{"a.example", "b.example", "2 domains"} {
+		if strings.Contains(login, d) {
+			t.Errorf("the login page shows %q", d)
+		}
 	}
 	sys := a.page("/system")
 	for _, want := range []string{"wss://a.example/relay", "wss://b.example/relay", "name@a.example", "name@b.example"} {
