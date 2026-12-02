@@ -24,6 +24,8 @@ type listener struct {
 }
 
 func (rl *Relay) GetListeningFilters() []nostr.Filter {
+	rl.listenersMu.RLock()
+	defer rl.listenersMu.RUnlock()
 	respfilters := make([]nostr.Filter, len(rl.listeners))
 	for i, l := range rl.listeners {
 		respfilters[i] = l.filter
@@ -44,6 +46,8 @@ func (rl *Relay) addListener(
 	defer rl.clientsMutex.Unlock()
 
 	if specs, ok := rl.clients[ws]; ok /* this will always be true unless client has disconnected very rapidly */ {
+		subrelay.listenersMu.Lock()
+		defer subrelay.listenersMu.Unlock()
 		idx := len(subrelay.listeners)
 		rl.clients[ws] = append(specs, listenerSpec{
 			id:       id,
@@ -77,6 +81,7 @@ func (rl *Relay) removeListenerId(ws *WebSocket, id string) {
 
 				// swap delete listeners one at a time, as they may be each in a different subrelay
 				srl := spec.subrelay // == rl in normal cases, but different when this came from a route
+				srl.listenersMu.Lock()
 
 				if spec.index != len(srl.listeners)-1 {
 					movedFromIndex := len(srl.listeners) - 1
@@ -93,6 +98,7 @@ func (rl *Relay) removeListenerId(ws *WebSocket, id string) {
 					rl.clients[moved.ws] = movedSpecs
 				}
 				srl.listeners = srl.listeners[0 : len(srl.listeners)-1] // finally reduce the slice length
+				srl.listenersMu.Unlock()
 			}
 		}
 	}
@@ -107,6 +113,7 @@ func (rl *Relay) removeClientAndListeners(ws *WebSocket) {
 			// no need to cancel contexts since they inherit from the main connection context
 			// just delete the listeners (swap-delete)
 			srl := spec.subrelay
+			srl.listenersMu.Lock()
 
 			if spec.index != len(srl.listeners)-1 {
 				movedFromIndex := len(srl.listeners) - 1
@@ -127,6 +134,7 @@ func (rl *Relay) removeClientAndListeners(ws *WebSocket) {
 				rl.clients[moved.ws] = movedSpecs
 			}
 			srl.listeners = srl.listeners[0 : len(srl.listeners)-1] // finally reduce the slice length
+			srl.listenersMu.Unlock()
 		}
 	}
 	delete(rl.clients, ws)
@@ -134,9 +142,16 @@ func (rl *Relay) removeClientAndListeners(ws *WebSocket) {
 
 // returns how many listeners were notified
 func (rl *Relay) notifyListeners(event *nostr.Event) int {
+	// Iterate over a copy taken under the lock: the slice is swap-deleted and
+	// appended to by other connections' REQ and CLOSE, and writing to a
+	// client must not hold up those.
+	rl.listenersMu.RLock()
+	listeners := slices.Clone(rl.listeners)
+	rl.listenersMu.RUnlock()
+
 	count := 0
 listenersloop:
-	for _, listener := range rl.listeners {
+	for _, listener := range listeners {
 		if listener.filter.Matches(event) {
 			for _, pb := range rl.PreventBroadcast {
 				if pb(listener.ws, event) {

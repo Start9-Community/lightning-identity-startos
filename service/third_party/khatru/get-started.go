@@ -61,5 +61,7 @@ func (rl *Relay) Shutdown(ctx context.Context) {
 		ws.conn.Close()
 	}
 	clear(rl.clients)
+	rl.listenersMu.Lock()
 	rl.listeners = rl.listeners[:0]
+	rl.listenersMu.Unlock()
 }

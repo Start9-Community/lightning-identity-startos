@@ -98,6 +98,7 @@ type Relay struct {
 	// also used for keeping track of who is listening to what
 	clients      map[*WebSocket][]listenerSpec
 	listeners    []listener
+	listenersMu  sync.RWMutex // guards listeners: written under clientsMutex of the relay that owns the client, read by notifyListeners from other goroutines
 	clientsMutex sync.Mutex
 
 	// set this to true to support negentropy

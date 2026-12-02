@@ -21,6 +21,7 @@ var subscriptionIDCounter atomic.Int64
 // Relay represents a connection to a Nostr relay.
 type Relay struct {
 	closeMutex sync.Mutex
+	connMu     sync.Mutex // guards Connection and ConnectionError, which the connection's own goroutines write
 
 	URL           string
 	requestHeader http.Header // e.g. for origin header
@@ -160,7 +161,9 @@ func (r *Relay) ConnectWithTLS(ctx context.Context, tlsConfig *tls.Config) error
 	if err != nil {
 		return fmt.Errorf("error opening websocket to '%s': %w", r.URL, err)
 	}
+	r.connMu.Lock()
 	r.Connection = conn
+	r.connMu.Unlock()
 
 	// ping every 29 seconds
 	ticker := time.NewTicker(29 * time.Second)
@@ -172,10 +175,13 @@ func (r *Relay) ConnectWithTLS(ctx context.Context, tlsConfig *tls.Config) error
 			select {
 			case <-r.connectionContext.Done():
 				ticker.Stop()
+				r.connMu.Lock()
 				r.Connection = nil
+				connErr := r.ConnectionError
+				r.connMu.Unlock()
 
 				for _, sub := range r.Subscriptions.Range {
-					sub.unsub(fmt.Errorf("relay connection closed: %w / %w", context.Cause(r.connectionContext), r.ConnectionError))
+					sub.unsub(fmt.Errorf("relay connection closed: %w / %w", context.Cause(r.connectionContext), connErr))
 				}
 				return
 
@@ -219,7 +225,9 @@ func (r *Relay) ConnectWithTLS(ctx context.Context, tlsConfig *tls.Config) error
 			buf.Reset()
 
 			if err := conn.ReadMessage(r.connectionContext, buf); err != nil {
+				r.connMu.Lock()
 				r.ConnectionError = err
+				r.connMu.Unlock()
 				r.close(err)
 				break
 			}
@@ -407,7 +415,10 @@ func (r *Relay) publish(ctx context.Context, id string, env Envelope) error {
 func (r *Relay) Subscribe(ctx context.Context, filters Filters, opts ...SubscriptionOption) (*Subscription, error) {
 	sub := r.PrepareSubscription(ctx, filters, opts...)
 
-	if r.Connection == nil {
+	r.connMu.Lock()
+	conn := r.Connection
+	r.connMu.Unlock()
+	if conn == nil {
 		return nil, fmt.Errorf("not connected to %s", r.URL)
 	}
 
@@ -573,11 +584,14 @@ func (r *Relay) close(reason error) error {
 	r.connectionContextCancel(reason)
 	r.connectionContextCancel = nil
 
-	if r.Connection == nil {
+	r.connMu.Lock()
+	conn := r.Connection
+	r.connMu.Unlock()
+	if conn == nil {
 		return fmt.Errorf("relay not connected")
 	}
 
-	err := r.Connection.Close()
+	err := conn.Close()
 	if err != nil {
 		return err
 	}
