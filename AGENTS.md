@@ -31,7 +31,11 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   LND's wording). Keep it that way; `lnd.IsPermissionDenied` goes by that wording because
   LND gives it nothing else.
 - `go build` in the sandbox uses `-modfile=.sandbox/go.mod`; the real `go.mod` carries no
-  replaces. Run `go mod tidy` on a machine with module access before a release.
+  replaces but the two for `third_party/`. Run `go mod tidy` on a machine with module access
+  before a release.
+- `service/third_party/` holds copies of khatru and go-nostr, which `go.mod` uses in place of
+  the releases. Each file is the released one except for the changes its README lists; never
+  edit a copy without listing the change there, with the test that fails without it.
 - `service/internal/admin/static/icon.svg` is a copy of the root `icon.svg` (the Admin UI
   embeds it; `go:embed` cannot reach above the module). Change the root icon, then copy it
   over; `TestIcon` fails while they differ.
