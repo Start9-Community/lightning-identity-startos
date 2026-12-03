@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"net"
 	"net/http"
 	"net/netip"
 	"sync"
@@ -100,20 +99,8 @@ func isMiss(status int) bool {
 }
 
 // fromThisHost reports whether a request was made from inside the
-// container: core talking to the embedded relay over loopback. Such a
-// request has no X-Forwarded-For, which the OS proxy adds to everything
-// that comes from outside, so an outside client cannot pass for one.
-func fromThisHost(r *http.Request) bool {
-	if r.Header.Get("X-Forwarded-For") != "" {
-		return false
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return false
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.Unmap().IsLoopback()
-}
+// container: core talking to the embedded relay over loopback.
+func fromThisHost(r *http.Request) bool { return httpx.FromThisHost(r) }
 
 // blockable reports whether an address may be blocked at all. Only public
 // ones: if the client address ever turns out to be a private one (a proxy
