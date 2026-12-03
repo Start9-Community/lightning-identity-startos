@@ -51,3 +51,9 @@ require (
 	golang.org/x/text v0.33.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260120221211-b8f7ae30c516 // indirect
 )
+
+// Copies of two relay libraries, only the packages this service builds.
+// third_party/README.md says where they come from and what is changed.
+replace github.com/fiatjaf/khatru => ./third_party/khatru
+
+replace github.com/nbd-wtf/go-nostr => ./third_party/go-nostr

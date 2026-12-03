@@ -32,7 +32,7 @@ details.confirm[open]>summary::after{content:" · cancel";color:var(--mut);font-
 .stat{margin:0 0 6px}.stat .big{margin:0}.warn{border-left:3px solid var(--bad);padding:6px 10px;margin:8px 0;background:#1d1416;border-radius:0 6px 6px 0}
 .inline{display:inline}.chk{display:inline-flex;align-items:center;gap:6px;margin:4px 12px 4px 0;color:var(--fg)}
 </style></head><body>
-<header><a class="brand" href="/"><img src="/icon.svg" width="30" height="30" alt=""><span>Lightning Identity{{if .Domains}} <span class="mut">· {{if eq (len .Domains) 1}}{{index .Domains 0}}{{else}}{{len .Domains}} domains{{end}}</span>{{end}}</span></a>
+<header><a class="brand" href="/"><img src="/icon.svg" width="30" height="30" alt=""><span>Lightning Identity</span></a>
 {{if not .HideLogout}}<nav><a href="/"{{if .OnDashboard}} class="on"{{end}}>Dashboard</a><a href="/system"{{if .OnSystem}} class="on"{{end}}>System</a><form method="post" action="/logout"><button class="ghost" type="submit">Log out</button></form></nav>{{end}}</header>
 <main>
 {{/* A result is shown once. The link reloads this page, where it is gone:

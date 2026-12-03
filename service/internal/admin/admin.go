@@ -405,10 +405,6 @@ func (s *Server) takeFlash(r *http.Request) *flash {
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data map[string]any) {
-	if data == nil {
-		data = map[string]any{}
-	}
-	data["Domains"] = s.o.Core.Domains()
 	var buf bytes.Buffer
 	if err := s.tmpl.ExecuteTemplate(&buf, name, data); err != nil {
 		s.o.Log.Error("render", "template", name, "err", err)
@@ -436,6 +432,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	info, ierr := s.o.Core.NodeInfo(ctx)
 	data := map[string]any{
 		"OnDashboard": true,
+		"HasDomains":  len(s.o.Core.Domains()) != 0,
 		"Identities":  ids,
 		"Balances":    balances,
 		"TotalMsat":   total,

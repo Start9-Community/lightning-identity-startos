@@ -1,5 +1,5 @@
 {{template "head" .}}
-{{if not .Domains}}<div class="card"><p class="bad">This service has no public domain yet. Add one to the <b>Public</b> interface in StartOS; until then no Lightning Address, NIP-05 name or NWC connection can resolve, and no identity can be added.</p></div>{{end}}
+{{if not .HasDomains}}<div class="card"><p class="bad">This service has no public domain yet. Add one to the <b>Public</b> interface in StartOS; until then no Lightning Address, NIP-05 name or NWC connection can resolve, and no identity can be added.</p></div>{{end}}
 {{if .Problems}}<div class="card"><h2>Needs attention</h2>
 {{range .Problems}}<p class="warn">{{.}}</p>{{end}}
 <p class="mut">Details are on the <a href="/system">System</a> page.</p></div>{{end}}

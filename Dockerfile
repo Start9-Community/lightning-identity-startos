@@ -6,6 +6,8 @@ FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src
 COPY service/go.mod service/go.sum* ./
+# go.mod replaces two libraries with the copies here, so they come first.
+COPY service/third_party/ ./third_party/
 # go.sum is committed once `go mod tidy` has run on a machine with module
 # access; -mod=mod lets a first build resolve it without failing.
 ENV GOFLAGS=-mod=mod CGO_ENABLED=0

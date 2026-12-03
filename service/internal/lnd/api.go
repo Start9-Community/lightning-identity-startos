@@ -433,8 +433,8 @@ func (c *Client) SendPaymentV2(ctx context.Context, req SendPaymentRequest) (*Pa
 	if err != nil {
 		return nil, err
 	}
-	if c.macaroon != "" {
-		httpReq.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
+	if mac := c.macaroonHex(); mac != "" {
+		httpReq.Header.Set("Grpc-Metadata-macaroon", mac)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	res, err := c.http.Do(httpReq)

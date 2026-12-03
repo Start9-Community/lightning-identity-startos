@@ -71,6 +71,9 @@ type Service struct {
 	domains    []string          // every served domain, sorted by name
 	domainBase map[string]string // domain -> where it is served (https://domain)
 
+	// ReconcileEvery and StreamGrace as they were when the service was made.
+	reconcileEvery, streamGrace time.Duration
+
 	askMu   sync.Mutex
 	askedAt time.Time // when the guard was last asked to check, see credentialRefused
 	pub     *Publisher
@@ -135,6 +138,9 @@ func New(cfg Config) (*Service, error) {
 
 		refreshEach: httpx.NewLimiter(refreshEachPerMinute, 2),
 		refreshAll:  httpx.NewLimiter(refreshPerMinute, 20),
+
+		reconcileEvery: ReconcileEvery,
+		streamGrace:    StreamGrace,
 	}
 	s.domains, s.domainBase = servedDomains(cfg)
 	// A database from before identities had domains of their own: every
