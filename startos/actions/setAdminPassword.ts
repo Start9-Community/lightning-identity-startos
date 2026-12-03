@@ -6,8 +6,9 @@ import { hashPassword } from '../utils'
 
 /**
  * Mints the admin password, stores only its scrypt hash, and shows the
- * password once. Re-running it rotates the password; core picks the new hash
- * up on its next start (main reads the hash with `.const()`).
+ * password once. Re-running it rotates the password: main reads the hash
+ * with `.const()`, so the service restarts with the new one, and since
+ * core keeps sessions in memory, every open session ends with it.
  */
 export const setAdminPassword = sdk.Action.withoutInput(
   'set-admin-password',
@@ -18,7 +19,7 @@ export const setAdminPassword = sdk.Action.withoutInput(
     ),
     warning: (await storeJson.read((s) => s.adminPasswordHash).const(effects))
       ? i18n(
-          'Replaces the current admin password; open sessions stay signed in until they expire.',
+          'Replaces the current admin password and restarts the service: everyone signed in to the Admin UI is signed out, and addresses are unreachable for a few seconds.',
         )
       : null,
     allowedStatuses: 'any',

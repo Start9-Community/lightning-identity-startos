@@ -22,7 +22,7 @@ const dict = {
   'The guard bakes a new credential as soon as LND answers.': 18,
   'Set Admin Password': 19,
   'Generate a new random password for the Admin UI. Replaces any existing password.': 20,
-  'Replaces the current admin password; open sessions stay signed in until they expire.': 21,
+  'Replaces the current admin password and restarts the service: everyone signed in to the Admin UI is signed out, and addresses are unreachable for a few seconds.': 21,
   'Admin Password': 22,
   'Copy this password now. It is not stored and cannot be shown again.': 23,
   Password: 24,
