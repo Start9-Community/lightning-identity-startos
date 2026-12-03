@@ -2,6 +2,7 @@ package lnurl
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -32,5 +33,32 @@ func TestBounds(t *testing.T) {
 	}
 	if _, err := ValidatePayerData(`[1]`); err == nil {
 		t.Fatal("non-object payer data accepted")
+	}
+}
+
+// The range an operator may give an identity: refused outside the floor and
+// the ceiling, never quietly moved inside them.
+func TestCheckBounds(t *testing.T) {
+	for _, ok := range [][2]int64{{AbsoluteMinMsat, AbsoluteMaxMsat}, {AbsoluteMinMsat, AbsoluteMinMsat}, {21_000, 1_000_000_000}} {
+		if err := CheckBounds(ok[0], ok[1]); err != nil {
+			t.Errorf("%d..%d msat refused: %v", ok[0], ok[1], err)
+		}
+	}
+	for _, c := range []struct {
+		min, max int64
+		want     string
+	}{
+		{AbsoluteMinMsat - 1, 1_000_000, "at least 1 sat"},
+		{0, 1_000_000, "at least 1 sat"},
+		{-1000, 1_000_000, "at least 1 sat"},
+		{1000, AbsoluteMaxMsat + 1, "at most 10,000,000 sats"},
+		{1000, AbsoluteMaxMsat + 1000, "at most 10,000,000 sats"},
+		{5000, 4000, "below the minimum"},
+		{1000, 0, "below the minimum"},
+	} {
+		err := CheckBounds(c.min, c.max)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%d..%d msat: got %v, want an error saying %q", c.min, c.max, err, c.want)
+		}
 	}
 }

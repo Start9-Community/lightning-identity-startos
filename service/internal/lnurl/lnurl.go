@@ -7,13 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 )
 
-// Limits every identity is clamped to, whatever the operator typed.
+// Limits on every identity: the form refuses amounts outside the first two
+// (CheckBounds), and what an earlier build stored is clamped to them.
 const (
 	AbsoluteMinMsat   = 1_000
 	AbsoluteMaxMsat   = 10_000_000_000 // 0.1 BTC per invoice
@@ -87,6 +90,31 @@ func BuildPayResponse(e *identity.Entry) PayResponse {
 		res.NostrPubkey = e.ZapPubkey
 	}
 	return res
+}
+
+// CheckBounds refuses a range an identity may not be given: a minimum under
+// the floor, a maximum over the ceiling, or a minimum above the maximum. It
+// is what stands between an operator's form and the store; ClampBounds
+// below remains for whatever an earlier build stored.
+func CheckBounds(minMsat, maxMsat int64) error {
+	switch {
+	case minMsat < AbsoluteMinMsat:
+		return fmt.Errorf("the minimum payment accepted must be at least %d sat", AbsoluteMinMsat/1000)
+	case maxMsat > AbsoluteMaxMsat:
+		return fmt.Errorf("the maximum payment accepted must be at most %s sats", groupThousands(AbsoluteMaxMsat/1000))
+	case maxMsat < minMsat:
+		return errors.New("the maximum payment accepted must not be below the minimum")
+	}
+	return nil
+}
+
+// groupThousands writes n with commas: 10000000 is "10,000,000".
+func groupThousands(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
 }
 
 // ClampBounds applies the absolute limits and fixes an inverted range.

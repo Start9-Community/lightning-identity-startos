@@ -30,6 +30,7 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/pw"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
@@ -652,6 +653,19 @@ func (s *Server) identityNew(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "identity_form.html", map[string]any{"New": true, "Config": s.o.Core.Config(), "DomainChoices": s.domainChoices(nil), "Identity": &store.Identity{Domain: s.onlyDomain(), MinSendableMsat: 1000, MaxSendableMsat: 1_000_000_000, CommentAllowed: 255, NIP05Enabled: true}})
 }
 
+// satToMsat is sat*1000, stopping at the largest int64 where the product
+// would wrap: a number that large is refused for its size, not mistaken for
+// a small or negative one.
+func satToMsat(sat int64) int64 {
+	if sat > math.MaxInt64/1000 {
+		return math.MaxInt64
+	}
+	if sat < math.MinInt64/1000 {
+		return math.MinInt64
+	}
+	return sat * 1000
+}
+
 func parseIdentityForm(r *http.Request, id *store.Identity) error {
 	id.Name = strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	// The form always sends the domain; a request without one leaves the
@@ -673,9 +687,17 @@ func parseIdentityForm(r *http.Request, id *store.Identity) error {
 	}
 	id.UserPubkey = pk
 	id.NIP05Enabled = r.FormValue("nip05") == "on" && pk != ""
-	min, _ := strconv.ParseInt(r.FormValue("min_sat"), 10, 64)
-	max, _ := strconv.ParseInt(r.FormValue("max_sat"), 10, 64)
-	id.MinSendableMsat, id.MaxSendableMsat = min*1000, max*1000
+	min, errMin := strconv.ParseInt(strings.TrimSpace(r.FormValue("min_sat")), 10, 64)
+	max, errMax := strconv.ParseInt(strings.TrimSpace(r.FormValue("max_sat")), 10, 64)
+	if errMin != nil || errMax != nil {
+		return errors.New("the minimum and maximum payment accepted must be whole numbers of sats")
+	}
+	// Refused here, whatever was stored before: an edit is the moment to
+	// make a range the service was only clamping into the one it uses.
+	id.MinSendableMsat, id.MaxSendableMsat = satToMsat(min), satToMsat(max)
+	if err := lnurl.CheckBounds(id.MinSendableMsat, id.MaxSendableMsat); err != nil {
+		return err
+	}
 	id.CommentAllowed, _ = strconv.Atoi(r.FormValue("comment_allowed"))
 	id.Relays = nil
 	for _, line := range strings.Split(r.FormValue("relays"), "\n") {
