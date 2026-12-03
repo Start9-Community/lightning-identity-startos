@@ -666,6 +666,30 @@ func satToMsat(sat int64) int64 {
 	return sat * 1000
 }
 
+// maxSats is the largest amount any form accepts: every bitcoin there will
+// ever be. Nothing honest is larger, and it keeps sats*1000 inside int64.
+const maxSats = int64(21_000_000) * 100_000_000
+
+// formWhole reads a whole number from a form field. An empty field is 0,
+// which the forms use for "none". Anything else that is not a whole number
+// from 0 to max is an error that names the field, never a silent 0: a
+// browser's number input accepts "1e5" and sends it as typed, and a budget
+// read as 0 is no budget at all.
+func formWhole(r *http.Request, field, what string, max int64) (int64, error) {
+	raw := strings.TrimSpace(r.FormValue(field))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 || n > max {
+		if max == maxSats {
+			return 0, fmt.Errorf("%s must be a whole number of sats, written in digits only", what)
+		}
+		return 0, fmt.Errorf("%s must be a whole number from 0 to %s, written in digits only", what, groupDigits(max))
+	}
+	return n, nil
+}
+
 func parseIdentityForm(r *http.Request, id *store.Identity) error {
 	id.Name = strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	// The form always sends the domain; a request without one leaves the
@@ -698,7 +722,11 @@ func parseIdentityForm(r *http.Request, id *store.Identity) error {
 	if err := lnurl.CheckBounds(id.MinSendableMsat, id.MaxSendableMsat); err != nil {
 		return err
 	}
-	id.CommentAllowed, _ = strconv.Atoi(r.FormValue("comment_allowed"))
+	comment, err := formWhole(r, "comment_allowed", "the comment length allowed", lnurl.MaxCommentAllowed)
+	if err != nil {
+		return err
+	}
+	id.CommentAllowed = int(comment)
 	id.Relays = nil
 	for _, line := range strings.Split(r.FormValue("relays"), "\n") {
 		if l := strings.TrimSpace(line); l != "" {
@@ -793,9 +821,9 @@ func (s *Server) identityAdjust(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	sat, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("amount_sat")), 10, 64)
+	sat, err := formWhole(r, "amount_sat", "the amount", maxSats)
 	if err != nil || sat <= 0 {
-		s.setFlash(r, flash{Title: "Not adjusted", Message: "Enter a whole number of sats greater than zero.", Error: true})
+		s.setFlash(r, flash{Title: "Not adjusted", Message: "Enter a whole number of sats greater than zero, in digits only.", Error: true})
 		http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
 		return
 	}
@@ -871,8 +899,15 @@ func (s *Server) connectionCreate(w http.ResponseWriter, r *http.Request) {
 	if len(methods) == 0 {
 		methods = []string{"get_info", "make_invoice", "lookup_invoice", "list_transactions"}
 	}
-	budgetSat, _ := strconv.ParseInt(r.FormValue("budget_sat"), 10, 64)
-	maxPaySat, _ := strconv.ParseInt(r.FormValue("max_pay_sat"), 10, 64)
+	// A limit that cannot be read is refused, not taken as "no limit".
+	budgetSat, err := formWhole(r, "budget_sat", "the budget", maxSats)
+	maxPaySat, err2 := formWhole(r, "max_pay_sat", "the per-payment limit", maxSats)
+	days, err3 := formWhole(r, "expires_days", "the number of days until it expires", 36_500)
+	if err := errors.Join(err, err2, err3); err != nil {
+		s.setFlash(r, flash{Title: "Connection not created", Message: firstLine(err), Error: true})
+		http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
+		return
+	}
 	period := r.FormValue("budget_period")
 	switch period {
 	case store.PeriodDaily, store.PeriodWeekly, store.PeriodMonthly, store.PeriodYearly, store.PeriodNever:
@@ -893,7 +928,7 @@ func (s *Server) connectionCreate(w http.ResponseWriter, r *http.Request) {
 		MaxPayMsat:   maxPaySat * 1000,
 		CreatedAt:    time.Now().UTC(),
 	}
-	if days, _ := strconv.Atoi(r.FormValue("expires_days")); days > 0 {
+	if days > 0 {
 		t := time.Now().Add(time.Duration(days) * 24 * time.Hour).UTC()
 		conn.ExpiresAt = &t
 	}
@@ -936,6 +971,13 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "node": err == nil})
 }
 
+// firstLine is the first of several joined errors: one thing to fix at a
+// time is what a form can show.
+func firstLine(err error) string {
+	msg, _, _ := strings.Cut(err.Error(), "\n")
+	return msg
+}
+
 func newID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
@@ -956,7 +998,7 @@ func (s *Server) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 		SelfPay:              r.FormValue("self_pay") == "on",
 		InvoiceExpirySeconds: minutes * 60,
 		FeeLimitPPM:          int64(math.Round(pct * 10_000)),
-		FeeLimitMinMsat:      minSat * 1000,
+		FeeLimitMinMsat:      satToMsat(minSat),
 	}
 	if err := s.o.Core.UpdateSettings(st); err != nil {
 		s.setFlash(r, flash{Title: "Settings not saved", Message: err.Error(), Error: true})
@@ -967,8 +1009,13 @@ func (s *Server) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sendingLowerCaps(w http.ResponseWriter, r *http.Request) {
-	maxPay, _ := strconv.ParseInt(r.FormValue("max_pay_sat"), 10, 64)
-	max24, _ := strconv.ParseInt(r.FormValue("max_24h_sat"), 10, 64)
+	maxPay, err1 := formWhole(r, "max_pay_sat", "the per-payment cap", maxSats)
+	max24, err2 := formWhole(r, "max_24h_sat", "the 24-hour cap", maxSats)
+	if err := errors.Join(err1, err2); err != nil {
+		s.setFlash(r, flash{Title: "Caps not changed", Message: firstLine(err), Error: true})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	if _, err := s.o.Core.LowerCaps(ctx, maxPay*1000, max24*1000); err != nil {

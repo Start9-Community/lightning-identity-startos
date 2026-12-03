@@ -61,3 +61,29 @@ func TestIdentityAmountsAreRefusedOutsideTheLimits(t *testing.T) {
 		t.Fatal("an old range was changed to another one past the ceiling")
 	}
 }
+
+// An adjustment is bounded, and so is what an identity's adjustments add up
+// to, so that a balance can never wrap around to another number.
+func TestAdjustmentsCannotWrapABalance(t *testing.T) {
+	s := domainsCore(t, t.TempDir(), "", "https://pay.example")
+	defer s.Close()
+	id := newOn(t, s, "pay.example", "alice")
+	for _, msat := range []int64{MaxLedgerMsat + 1, -MaxLedgerMsat - 1, 9_223_372_036_854_775_807} {
+		if _, err := s.Adjust(id, msat, ""); err == nil {
+			t.Errorf("an adjustment of %d msat was accepted", msat)
+		}
+	}
+	if _, err := s.Adjust(id, MaxLedgerMsat, ""); err != nil {
+		t.Fatalf("the largest adjustment: %v", err)
+	}
+	if _, err := s.Adjust(id, 1000, ""); err == nil {
+		t.Fatal("adjustments were allowed to add up past the bound")
+	}
+	// Back down is always possible.
+	if _, err := s.Adjust(id, -MaxLedgerMsat, ""); err != nil {
+		t.Fatal(err)
+	}
+	if bal, _ := s.Balance(id.ID); bal.Adjusted != 0 || bal.Available != 0 {
+		t.Fatalf("balance after a credit and its debit: %+v", bal)
+	}
+}
