@@ -31,7 +31,7 @@ Anything on a public domain gets probed by scanners looking for files such as `/
 
 ## Using the available features
 
-**Lightning Addresses and zaps.** Anyone can pay `name@yourdomain` from a Lightning wallet. Nostr clients zap it, and the receipt is published to the relays the zapper named, to any extra receipt relays you listed on the identity, and to this service's own relay. Each identity has its own minimum, maximum and comment length. Disabling an identity stops new lookups and invoices; verification of invoices already issued still works.
+**Lightning Addresses and zaps.** Anyone can pay `name@yourdomain` from a Lightning wallet. Nostr clients zap it, and the receipt is published to the relays the zapper named, to any extra receipt relays you listed on the identity, and to this service's own relay. Each identity has its own minimum and maximum payment accepted (from 1 sat to 10,000,000 sats) and comment length. Disabling an identity stops new lookups and invoices; verification of invoices already issued still works.
 
 **NIP-05.** Put `name@yourdomain` in the NIP-05 field of your Nostr profile; clients verify it against this service. It returns no relay hint: this service's relay is not where your notes live, and nothing about it needs to appear in your profile.
 
@@ -50,6 +50,8 @@ Anything on a public domain gets probed by scanners looking for files such as `/
 **The relay** at `wss://yourdomain/relay` (the same relay under each of your domains) is not a general relay and you never need to add it to a Nostr client. It carries the wallet traffic between your apps and this service (held in memory for a minute at most, never saved), keeps each identity's wallet-service info event, and stores zap receipts. It accepts nothing else and from no other keys.
 
 **Keys.** Each identity's zap key and wallet key can be rotated from its page. Rotating the wallet key revokes all of that identity's connections, since each connection string names the key.
+
+**Backups.** A StartOS backup of this service holds your identities with their keys, balances and history, the apps connected to them, your sites and settings, and whether sending is authorized and with which caps. Restoring brings all of it back, sending included: if sending was on when the backup was made, it is on again under the same caps once the service has started, also when you restore beside a different LND node. Turn it off on the Admin UI dashboard, or run **Authorize Sending** with other caps, if that is not what you want.
 
 **Logs.** Every Nostr event in or out is logged with its kind, id and the sender's public key: wallet requests and their outcome in the `core` log, events the relay accepted or refused (and why, and from which IP) plus every web request with its IP in the `edge` log. When a zap or a wallet app misbehaves, that is the place to look.
 

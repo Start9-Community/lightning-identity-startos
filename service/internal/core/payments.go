@@ -402,6 +402,10 @@ func (s *Service) Balance(identityID string) (store.Balance, error) {
 	return s.store.IdentityBalance(identityID)
 }
 
+// MaxLedgerMsat is every bitcoin that will ever exist, in millisats. One
+// adjustment, and all of an identity's adjustments together, stay within it.
+const MaxLedgerMsat = int64(21_000_000) * 100_000_000 * 1000
+
 // Adjust credits (positive) or debits (negative) an identity's balance. It is
 // bookkeeping only: nothing moves on the node, and the sum of all identity
 // balances is not checked against the node's liquidity, so a credited
@@ -411,6 +415,9 @@ func (s *Service) Adjust(id *store.Identity, amountMsat int64, note string) (*st
 	if amountMsat == 0 {
 		return nil, errors.New("amount must not be zero")
 	}
+	if amountMsat > MaxLedgerMsat || amountMsat < -MaxLedgerMsat {
+		return nil, errors.New("that is more bitcoin than exists")
+	}
 	note = strings.TrimSpace(note)
 	if len(note) > 200 {
 		return nil, errors.New("note is too long (200 characters)")
@@ -418,6 +425,15 @@ func (s *Service) Adjust(id *store.Identity, amountMsat int64, note string) (*st
 	a := &store.Adjustment{ID: newID(), IdentityID: id.ID, AmountMsat: amountMsat, Note: note, CreatedAt: time.Now().UTC()}
 	spendMu.Lock()
 	defer spendMu.Unlock()
+	// The adjustments of one identity stay within the same bound together,
+	// so that no run of them can make its balance wrap around.
+	bal, err := s.store.IdentityBalance(id.ID)
+	if err != nil {
+		return nil, err
+	}
+	if sum := bal.Adjusted + amountMsat; sum > MaxLedgerMsat || sum < -MaxLedgerMsat {
+		return nil, errors.New("this identity's adjustments would add up to more bitcoin than exists")
+	}
 	if err := s.store.PutAdjustment(a); err != nil {
 		return nil, err
 	}

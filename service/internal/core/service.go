@@ -26,6 +26,7 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
@@ -400,6 +401,9 @@ func (s *Service) NewIdentity(domain, name, displayName, userPubkey string, nip0
 	if err := s.checkDomain(domain); err != nil {
 		return nil, err
 	}
+	if err := lnurl.CheckBounds(minMsat, maxMsat); err != nil {
+		return nil, err
+	}
 	name = strings.ToLower(strings.TrimSpace(name))
 	if !identity.ValidName(name) {
 		return nil, errors.New("name may contain only a-z, 0-9, dot, underscore and dash (or be `_`)")
@@ -456,8 +460,18 @@ func (s *Service) NewIdentity(domain, name, displayName, userPubkey string, nip0
 // is where it was put and moving it is the operator's decision.
 func (s *Service) UpdateIdentity(id *store.Identity) error {
 	id.Domain = strings.ToLower(strings.TrimSpace(id.Domain))
-	if old, err := s.store.GetIdentity(id.ID); err != nil || old.Domain != id.Domain {
+	old, err := s.store.GetIdentity(id.ID)
+	if err != nil || old.Domain != id.Domain {
 		if err := s.checkDomain(id.Domain); err != nil {
+			return err
+		}
+	}
+	// A range is checked when it changes. An identity whose stored range an
+	// earlier build let through keeps working (it is clamped where it is
+	// used) and can still have its keys rotated; the form refuses it the
+	// next time the identity is edited.
+	if err != nil || old.MinSendableMsat != id.MinSendableMsat || old.MaxSendableMsat != id.MaxSendableMsat {
+		if err := lnurl.CheckBounds(id.MinSendableMsat, id.MaxSendableMsat); err != nil {
 			return err
 		}
 	}
