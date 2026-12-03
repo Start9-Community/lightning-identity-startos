@@ -51,6 +51,8 @@ Anything on a public domain gets probed by scanners looking for files such as `/
 
 **Keys.** Each identity's zap key and wallet key can be rotated from its page. Rotating the wallet key revokes all of that identity's connections, since each connection string names the key.
 
+**Backups.** A StartOS backup of this service holds your identities with their keys, balances and history, the apps connected to them, your sites and settings, and whether sending is authorized and with which caps. Restoring brings all of it back, sending included: if sending was on when the backup was made, it is on again under the same caps once the service has started, also when you restore beside a different LND node. Turn it off on the Admin UI dashboard, or run **Authorize Sending** with other caps, if that is not what you want.
+
 **Logs.** Every Nostr event in or out is logged with its kind, id and the sender's public key: wallet requests and their outcome in the `core` log, events the relay accepted or refused (and why, and from which IP) plus every web request with its IP in the `edge` log. When a zap or a wallet app misbehaves, that is the place to look.
 
 **Your home IP.** This service connects out to Nostr relays on its own: the relays a zapper names (to deliver zap receipts) and any receipt or NWC relay you list on an identity. If you publish the Public interface through a tunnel such as StartTunnel to keep your home IP private, send this service's outbound traffic through that tunnel too, or those relays see your home IP. If you use the tunnel for another reason, such as a port your router cannot forward, there is nothing to change.

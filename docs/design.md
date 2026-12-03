@@ -607,11 +607,13 @@ The copies are kept in this repository rather than in forks elsewhere so that ev
 
 Also corrected: Set Admin Password warned that open sessions stay signed in, when the restart it causes ends them all (sessions live in core's memory); and the README gave the metadata limit as 8 KiB where the code and the rest of the document say 4096 characters.
 
-Looked at and left as they are, each a choice an operator may want to know of:
+Three more were looked at, first left as they were, and then changed on the operator's word the same day:
 
-- *The session cookie has no `Secure` attribute.* The Admin UI is reached over the LAN or Tor, not always over TLS, so the attribute cannot simply be set; it could be when a request arrived over TLS. Not done here, since it changes sign-in on the eve of a release and cannot be tried without a node.
-- *Signing in is limited for everyone together* (ten attempts a minute) as well as per address, because the address can be forged by a host that reaches the container directly. Someone on the LAN can therefore keep the operator from signing in while they keep trying. The password is 32 random characters, so the limit protects nothing that needs it; it could go.
-- *A backup carries the sending authorization* (`guard/state.json`: on or off, the caps), so a restore beside another LND resumes sending under the same caps once the guard has baked. Deliberate (§4.4); worth a line in the restore instructions.
+- *The session cookie is `Secure` when the sign-in arrived over TLS.* It had no such attribute. The Admin UI is reached over the LAN or Tor, not always over TLS, so the attribute cannot simply be set: the browser would drop the cookie on an onion address or plain http. The OS proxy says how a request arrived (`X-Forwarded-Proto`), and a session started over TLS now gets the attribute, so the browser never sends that cookie in the clear afterwards. Signing out clears the cookie with the attributes it was set with.
+- *Signing in is limited per address only.* There was a second limit on everyone together (ten attempts a minute), because the address can be forged by a host that reaches the container directly. It let anyone on the LAN keep the operator from signing in for as long as they kept guessing, and it protected nothing: the password is 32 random characters, minted by the action and never chosen. It is gone; the per-address limit and the pause after a wrong password remain.
+- *A restore brings the sending authorization back*, since the backup carries `guard/state.json` (on or off, the caps). That is deliberate (§4.4), but an operator restoring beside another LND should know that sending resumes there under the same caps. The README and the instructions now say so.
+
+Looked at and left as they are:
+
 - *The relay takes the client address from the leftmost public entry of `X-Forwarded-For`* (khatru), where edge takes the rightmost. Both are right while the OS proxy strips what a client sends, which it does.
 - *A static site is served through links*: the unpacker never creates one, but a link put into `sites/<domain>/` by hand is followed, within what edge can read, which is nothing secret.
-

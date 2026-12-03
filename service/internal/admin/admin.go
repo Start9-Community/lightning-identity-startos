@@ -346,13 +346,28 @@ func (s *Server) sessionToken(r *http.Request) string {
 	return c.Value
 }
 
+// overTLS reports whether the browser's connection was encrypted. The OS
+// proxy terminates TLS and says so in X-Forwarded-Proto; r.TLS covers a
+// listener of our own. A session started that way gets a Secure cookie,
+// which the browser then never sends in the clear. The Admin UI is also
+// reached without TLS (an onion address, plain http on the LAN), and there
+// the attribute must be left off or the browser would drop the cookie.
+func overTLS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "login.html", map[string]any{"NoPassword": s.o.PasswordHash == "", "HideLogout": true})
 }
 
 func (s *Server) loginPost(w http.ResponseWriter, r *http.Request) {
+	// Limited per address only. There was a second limit on everyone
+	// together, because an address can be forged by a host that reaches the
+	// container directly; but it let anyone on the LAN keep the operator
+	// out by guessing, and it protected nothing: the password is 32 random
+	// characters, minted by the Set Admin Password action, never chosen.
 	ip := httpx.ClientIP(r)
-	if !s.login.Allow(ip) || !s.login.Allow("*") {
+	if !s.login.Allow(ip) {
 		time.Sleep(2 * time.Second)
 		s.render(w, "login.html", map[string]any{"Error": "Too many attempts. Wait a minute and try again.", "HideLogout": true})
 		return
@@ -373,7 +388,7 @@ func (s *Server) loginPost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions[token] = time.Now().Add(sessionTTL)
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: overTLS(r), SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -383,7 +398,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	delete(s.sessions, tok)
 	delete(s.flashes, tok)
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, Secure: overTLS(r), SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
