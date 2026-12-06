@@ -98,10 +98,6 @@ func isMiss(status int) bool {
 	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
 }
 
-// fromThisHost reports whether a request was made from inside the
-// container: core talking to the embedded relay over loopback.
-func fromThisHost(r *http.Request) bool { return httpx.FromThisHost(r) }
-
 // blockable reports whether an address may be blocked at all. Only public
 // ones: if the client address ever turns out to be a private one (a proxy
 // in front that does not pass the real address on, an overlay network),

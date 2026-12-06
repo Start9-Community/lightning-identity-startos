@@ -25,6 +25,10 @@ func TestBounds(t *testing.T) {
 	if max != min {
 		t.Fatal("inverted range not fixed")
 	}
+	min, max = ClampBounds(AbsoluteMaxMsat+1000, AbsoluteMaxMsat+2000)
+	if min != AbsoluteMaxMsat || max != AbsoluteMaxMsat {
+		t.Fatalf("legacy range above the ceiling was clamped to %d..%d", min, max)
+	}
 	if ValidateComment(0, "hi") == nil || ValidateComment(2, "hello") == nil || ValidateComment(5, "hello") != nil {
 		t.Fatal("comment rules")
 	}

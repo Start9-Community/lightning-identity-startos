@@ -9,14 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/numfmt"
 )
 
-// Limits on every identity: the form refuses amounts outside the first two
-// (CheckBounds), and what an earlier build stored is clamped to them.
+// LNURL request and payment bounds.
 const (
 	AbsoluteMinMsat   = 1_000
 	AbsoluteMaxMsat   = 10_000_000_000 // 0.1 BTC per invoice
@@ -92,43 +92,26 @@ func BuildPayResponse(e *identity.Entry) PayResponse {
 	return res
 }
 
-// CheckBounds refuses a range an identity may not be given: a minimum under
-// the floor, a maximum over the ceiling, or a minimum above the maximum. It
-// is what stands between an operator's form and the store; ClampBounds
-// below remains for whatever an earlier build stored.
+// CheckBounds rejects identity payment ranges that would not be used as saved.
 func CheckBounds(minMsat, maxMsat int64) error {
 	switch {
 	case minMsat < AbsoluteMinMsat:
-		return fmt.Errorf("the minimum payment accepted must be at least %d sat", AbsoluteMinMsat/1000)
+		return fmt.Errorf("the minimum payment accepted must be at least %d sat", AbsoluteMinMsat/amount.MsatsPerSat)
 	case maxMsat > AbsoluteMaxMsat:
-		return fmt.Errorf("the maximum payment accepted must be at most %s sats", groupThousands(AbsoluteMaxMsat/1000))
+		return fmt.Errorf("the maximum payment accepted must be at most %s sats", numfmt.GroupDigits(AbsoluteMaxMsat/amount.MsatsPerSat))
 	case maxMsat < minMsat:
 		return errors.New("the maximum payment accepted must not be below the minimum")
 	}
 	return nil
 }
 
-// groupThousands writes n with commas: 10000000 is "10,000,000".
-func groupThousands(n int64) string {
-	s := strconv.FormatInt(n, 10)
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
+// ClampBounds returns an ordered range wholly inside the absolute payment bounds.
+func ClampBounds(minMsat, maxMsat int64) (int64, int64) {
+	minMsat = min(max(minMsat, AbsoluteMinMsat), AbsoluteMaxMsat)
+	if maxMsat <= 0 || maxMsat > AbsoluteMaxMsat {
+		maxMsat = AbsoluteMaxMsat
 	}
-	return s
-}
-
-// ClampBounds applies the absolute limits and fixes an inverted range.
-func ClampBounds(min, max int64) (int64, int64) {
-	if min < AbsoluteMinMsat {
-		min = AbsoluteMinMsat
-	}
-	if max <= 0 || max > AbsoluteMaxMsat {
-		max = AbsoluteMaxMsat
-	}
-	if max < min {
-		max = min
-	}
-	return min, max
+	return minMsat, max(minMsat, maxMsat)
 }
 
 func clampInt(v, lo, hi int) int {

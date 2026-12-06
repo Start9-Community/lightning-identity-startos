@@ -51,9 +51,8 @@ func (s *Service) CreateInvoice(ctx context.Context, p CreateInvoiceParams) (*st
 	if err != nil || id.Disabled {
 		return nil, errors.New("unknown address")
 	}
-	min, max := lnurl.ClampBounds(id.MinSendableMsat, id.MaxSendableMsat)
-	if p.AmountMsat < min || p.AmountMsat > max {
-		return nil, fmt.Errorf("amount must be between %d and %d msat", min, max)
+	if err := lnurl.ValidateAmount(id.MinSendableMsat, id.MaxSendableMsat, p.AmountMsat); err != nil {
+		return nil, err
 	}
 	if err := s.checkOpenCaps(id.ID); err != nil {
 		return nil, err

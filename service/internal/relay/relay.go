@@ -80,12 +80,7 @@ func New(o Options) *khatru.Relay {
 		rl.Log.Printf("nostr: websocket closed ip=%s", khatru.GetIP(ctx))
 	})
 
-	// The per-address limits below are for clients. Core is not one: it
-	// publishes every wallet reply, notification and zap receipt here over
-	// loopback, all from one address, and a limit sized for a stranger
-	// (30 events a minute) would drop its replies in any busy minute. Only
-	// a process in this container can connect that way (httpx.FromThisHost),
-	// and what it may publish is still decided by authorPolicy.
+	// Core's loopback traffic shares the total cap and author policy.
 	own := func(ctx context.Context) bool {
 		c := khatru.GetConnection(ctx)
 		return c != nil && httpx.FromThisHost(c.Request)

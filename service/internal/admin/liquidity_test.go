@@ -121,14 +121,6 @@ func TestDashboardLiquidityStates(t *testing.T) {
 	}
 }
 
-func TestGroupDigits(t *testing.T) {
-	for n, want := range map[int64]string{0: "0", 7: "7", 999: "999", 1000: "1,000", 12345: "12,345", 123456: "123,456", 1234567: "1,234,567", 2100000000000000: "2,100,000,000,000,000", -1234: "-1,234"} {
-		if got := groupDigits(n); got != want {
-			t.Errorf("groupDigits(%d) = %q, want %q", n, got, want)
-		}
-	}
-}
-
 // The icon is served without a login (the login page shows it), as SVG, and
 // may be cached; every page links it. The embedded copy must be the package
 // icon at the repository root.

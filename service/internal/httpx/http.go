@@ -41,11 +41,8 @@ func ClientIP(r *http.Request) string {
 	return host
 }
 
-// FromThisHost reports whether a request was made from inside the
-// container, which in this service means core talking to the embedded relay
-// over loopback. Such a request has no X-Forwarded-For, which the OS proxy
-// adds to everything that comes from outside, so an outside client cannot
-// pass for one.
+// FromThisHost identifies direct loopback requests. StartOS must set
+// X-Forwarded-For on every forwarded request received over loopback.
 func FromThisHost(r *http.Request) bool {
 	if r == nil || r.Header.Get("X-Forwarded-For") != "" {
 		return false

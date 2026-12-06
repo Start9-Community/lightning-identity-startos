@@ -5,14 +5,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"io"
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndgrpc"
 	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
@@ -173,9 +174,8 @@ func (g *Guard) setMiddleware(up bool) {
 	g.update(func(s *Status) { s.MiddlewareRegistered = up })
 }
 
-// maxMsat is every bitcoin that will ever exist, in millisatoshi. No honest
-// amount or fee limit exceeds it, and two of them cannot overflow int64.
-const maxMsat = int64(21_000_000) * 100_000_000 * 1000
+// Two amounts bounded by maxMsat fit in int64.
+const maxMsat = amount.SupplyMsat
 
 func reject(msg string) *lnrpc.InterceptFeedback { return &lnrpc.InterceptFeedback{Error: msg} }
 

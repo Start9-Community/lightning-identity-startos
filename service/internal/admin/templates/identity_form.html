@@ -25,11 +25,11 @@
 </div>
 <div>
 <label for="min_sat">Minimum payment accepted (sats)</label>
-<input type="number" id="min_sat" name="min_sat" value="{{div1000 .Identity.MinSendableMsat}}" min="1" max="10000000">
+<input type="number" id="min_sat" name="min_sat" value="{{div1000 .Identity.MinSendableMsat}}" min="{{minPaySats}}" max="{{maxPaySats}}" required>
 <label for="max_sat">Maximum payment accepted (sats)</label>
-<input type="number" id="max_sat" name="max_sat" value="{{div1000 .Identity.MaxSendableMsat}}" min="1" max="10000000">
+<input type="number" id="max_sat" name="max_sat" value="{{div1000 .Identity.MaxSendableMsat}}" min="{{minPaySats}}" max="{{maxPaySats}}" required>
 <label for="comment_allowed">Comment length allowed (0 = no comments)</label>
-<input type="number" id="comment_allowed" name="comment_allowed" value="{{.Identity.CommentAllowed}}" min="0" max="1024">
+<input type="number" id="comment_allowed" name="comment_allowed" value="{{.Identity.CommentAllowed}}" min="0" max="{{maxCommentAllowed}}">
 <label for="nwc_relay">NWC relay (blank = this service's own relay)</label>
 <input type="text" id="nwc_relay" name="nwc_relay" value="{{.Identity.NWCRelay}}" placeholder="wss://<the identity's domain>/relay">
 <label for="relays">Extra relays for zap receipts (one per line; the zapper's relays and this service's relay are always used)</label>

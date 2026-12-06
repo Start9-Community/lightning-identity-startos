@@ -1,8 +1,12 @@
 package core
 
 import (
+	"math"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 // An identity is given a range the service will use as written, or none:
@@ -62,9 +66,7 @@ func TestIdentityAmountsAreRefusedOutsideTheLimits(t *testing.T) {
 	}
 }
 
-// An adjustment is bounded, and so is what an identity's adjustments add up
-// to, so that a balance can never wrap around to another number.
-func TestAdjustmentsCannotWrapABalance(t *testing.T) {
+func TestAdjustmentsStayWithinTheLedgerBound(t *testing.T) {
 	s := domainsCore(t, t.TempDir(), "", "https://pay.example")
 	defer s.Close()
 	id := newOn(t, s, "pay.example", "alice")
@@ -85,5 +87,37 @@ func TestAdjustmentsCannotWrapABalance(t *testing.T) {
 	}
 	if bal, _ := s.Balance(id.ID); bal.Adjusted != 0 || bal.Available != 0 {
 		t.Fatalf("balance after a credit and its debit: %+v", bal)
+	}
+}
+
+func TestLegacyAdjustmentTotalsCanBeCorrectedInSteps(t *testing.T) {
+	s := domainsCore(t, t.TempDir(), "", "https://pay.example")
+	defer s.Close()
+	for _, tc := range []struct {
+		name string
+		sign int64
+	}{{"credit", 1}, {"debit", -1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := newOn(t, s, "pay.example", tc.name)
+			legacy := tc.sign * (math.MaxInt64 / 1000 * 1000)
+			if err := s.Store().PutAdjustment(&store.Adjustment{ID: newID(), IdentityID: id.ID, AmountMsat: legacy, CreatedAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			step := tc.sign * MaxLedgerMsat
+			if _, err := s.Adjust(id, step, ""); err == nil {
+				t.Fatal("an adjustment farther from the limit was accepted")
+			}
+			for range 4 {
+				if _, err := s.Adjust(id, -step, ""); err != nil {
+					t.Fatalf("a step toward the limit was refused: %v", err)
+				}
+			}
+			if bal, err := s.Balance(id.ID); err != nil || bal.Adjusted != legacy-4*step {
+				t.Fatalf("balance after legacy correction: %+v, %v", bal, err)
+			}
+			if _, err := s.Adjust(id, step, ""); err == nil {
+				t.Fatal("the restored limit did not hold")
+			}
+		})
 	}
 }

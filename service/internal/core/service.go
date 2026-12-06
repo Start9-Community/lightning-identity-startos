@@ -457,7 +457,8 @@ func (s *Service) NewIdentity(domain, name, displayName, userPubkey string, nip0
 // UpdateIdentity stores an edited identity and republishes the document. An
 // identity may be moved to another served domain, which changes its address;
 // it may also stay on a domain the service no longer answers for, since that
-// is where it was put and moving it is the operator's decision.
+// is where it was put and moving it is the operator's decision. Unchanged
+// legacy payment bounds do not block unrelated updates such as key rotation.
 func (s *Service) UpdateIdentity(id *store.Identity) error {
 	id.Domain = strings.ToLower(strings.TrimSpace(id.Domain))
 	old, err := s.store.GetIdentity(id.ID)
@@ -466,10 +467,6 @@ func (s *Service) UpdateIdentity(id *store.Identity) error {
 			return err
 		}
 	}
-	// A range is checked when it changes. An identity whose stored range an
-	// earlier build let through keeps working (it is clamped where it is
-	// used) and can still have its keys rotated; the form refuses it the
-	// next time the identity is edited.
 	if err != nil || old.MinSendableMsat != id.MinSendableMsat || old.MaxSendableMsat != id.MaxSendableMsat {
 		if err := lnurl.CheckBounds(id.MinSendableMsat, id.MaxSendableMsat); err != nil {
 			return err

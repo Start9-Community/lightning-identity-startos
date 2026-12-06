@@ -73,6 +73,21 @@ func TestSessionCookieIsSecureOverTLS(t *testing.T) {
 	}
 }
 
+func TestSignInRecoversWhenHashCapacityReturns(t *testing.T) {
+	a := newAdminOn(t, t.TempDir(), "pay.example")
+	defer a.svc.Close()
+	for range cap(a.srv.hashSlots) {
+		a.srv.hashSlots <- struct{}{}
+	}
+	if rec := signIn(a.srv, "hunter2hunter2", "192.0.2.10", true); rec.Code != http.StatusServiceUnavailable || sessionOf(rec) != nil {
+		t.Fatalf("sign-in with no hash capacity: HTTP %d", rec.Code)
+	}
+	<-a.srv.hashSlots
+	if c := sessionOf(signIn(a.srv, "hunter2hunter2", "192.0.2.10", true)); c == nil {
+		t.Fatal("sign-in was still unavailable after a hash slot freed up")
+	}
+}
+
 // Wrong guesses are limited for the address they come from, and for no one
 // else: someone guessing must not be able to keep the operator out.
 func TestSignInIsLimitedPerAddressOnly(t *testing.T) {

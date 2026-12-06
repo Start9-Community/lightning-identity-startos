@@ -300,14 +300,14 @@ func TestIdentityFormRefusesAmountsOutsideTheLimits(t *testing.T) {
 		return a.post("/identities", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "min_sat": {min}, "max_sat": {max}, "comment_allowed": {"0"}})
 	}
 	for _, c := range []struct{ min, max, want string }{
-		{"0", "1000", "at least 1 sat"},
-		{"-5", "1000", "at least 1 sat"},
-		{"1", "10000001", "at most 10,000,000 sats"},
-		{"1", "9223372036854775807", "at most 10,000,000 sats"}, // times 1000 would wrap
+		{"0", "1000", "the minimum payment accepted (sats) must be a whole number from 1 to 10,000,000"},
+		{"-5", "1000", "the minimum payment accepted (sats)"},
+		{"1", "10000001", "the maximum payment accepted (sats) must be a whole number from 1 to 10,000,000"},
+		{"1", "9223372036854775807", "the maximum payment accepted (sats)"},
 		{"500", "100", "below the minimum"},
-		{"", "1000", "whole numbers of sats"},
-		{"1", "1.5", "whole numbers of sats"},
-		{"1", "lots", "whole numbers of sats"},
+		{"", "1000", "the minimum payment accepted (sats)"},
+		{"1", "1.5", "the maximum payment accepted (sats)"},
+		{"1", "lots", "the maximum payment accepted (sats)"},
 	} {
 		rec := try(c.min, c.max)
 		if rec.Code == http.StatusSeeOther || !strings.Contains(rec.Body.String(), c.want) {
@@ -330,7 +330,7 @@ func TestIdentityFormRefusesAmountsOutsideTheLimits(t *testing.T) {
 
 	// An edit past the ceiling is refused, says why, and changes nothing.
 	a.post(loc+"/update", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "display_name": {"changed"}, "min_sat": {"1"}, "max_sat": {"20000000"}, "comment_allowed": {"0"}})
-	if page := a.page(loc); !strings.Contains(page, "Not saved") || !strings.Contains(page, "at most 10,000,000 sats") {
+	if page := a.page(loc); !strings.Contains(page, "Not saved") || !strings.Contains(page, "from 1 to 10,000,000") {
 		t.Error("the refused edit is not reported")
 	}
 	if got, _ := a.svc.Store().GetIdentity(id.ID); got.MaxSendableMsat != 10_000_000_000 || got.DisplayName == "changed" {
@@ -345,7 +345,7 @@ func TestIdentityFormRefusesAmountsOutsideTheLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.post(loc+"/update", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "display_name": {"changed"}, "min_sat": {"1"}, "max_sat": {"21000000"}, "comment_allowed": {"0"}})
-	if page := a.page(loc); !strings.Contains(page, "at most 10,000,000 sats") {
+	if page := a.page(loc); !strings.Contains(page, "from 1 to 10,000,000") {
 		t.Error("saving an old range past the ceiling is not refused")
 	}
 	if got, _ := a.svc.Store().GetIdentity(id.ID); got.DisplayName == "changed" {
