@@ -14,6 +14,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip11"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 )
 
@@ -79,9 +80,18 @@ func New(o Options) *khatru.Relay {
 		rl.Log.Printf("nostr: websocket closed ip=%s", khatru.GetIP(ctx))
 	})
 
+	// Core's loopback traffic shares the total cap and author policy.
+	own := func(ctx context.Context) bool {
+		c := khatru.GetConnection(ctx)
+		return c != nil && httpx.FromThisHost(c.Request)
+	}
+	connLimit := policies.ConnectionRateLimiter(10, time.Minute, 30)
+	eventLimit := policies.EventIPRateLimiter(30, time.Minute, 60)
+	filterLimit := policies.FilterIPRateLimiter(60, time.Minute, 120)
+
 	var conns int64
 	rl.RejectConnection = append(rl.RejectConnection,
-		policies.ConnectionRateLimiter(10, time.Minute, 30),
+		func(r *http.Request) bool { return !httpx.FromThisHost(r) && connLimit(r) },
 		func(r *http.Request) bool { return atomic.LoadInt64(&conns) >= MaxConnections },
 	)
 	rl.OnConnect = append(rl.OnConnect, func(ctx context.Context) { atomic.AddInt64(&conns, 1) })
@@ -101,7 +111,12 @@ func New(o Options) *khatru.Relay {
 		policies.PreventTooManyIndexableTags(16, []int{KindZapReceipt}, nil),
 		policies.PreventTimestampsInThePast(2 * time.Hour),
 		policies.PreventTimestampsInTheFuture(15 * time.Minute),
-		policies.EventIPRateLimiter(30, time.Minute, 60),
+		func(ctx context.Context, ev *nostr.Event) (bool, string) {
+			if own(ctx) {
+				return false, ""
+			}
+			return eventLimit(ctx, ev)
+		},
 		expiredPolicy, // NIP-40: never accept an event that has already expired
 		authorPolicy(o.Identities),
 	}
@@ -119,7 +134,12 @@ func New(o Options) *khatru.Relay {
 	rl.RejectFilter = append(rl.RejectFilter,
 		policies.NoComplexFilters,
 		policies.NoSearchQueries,
-		policies.FilterIPRateLimiter(60, time.Minute, 120),
+		func(ctx context.Context, f nostr.Filter) (bool, string) {
+			if own(ctx) {
+				return false, ""
+			}
+			return filterLimit(ctx, f)
+		},
 		func(ctx context.Context, f nostr.Filter) (bool, string) {
 			if f.Limit > MaxLimit {
 				return true, "blocked: limit too high"

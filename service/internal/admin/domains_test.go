@@ -284,3 +284,86 @@ func TestOneDomainOrNoneInTheAdminUI(t *testing.T) {
 		t.Error("the System page does not say that there is no domain")
 	}
 }
+
+// The two amounts on the identity form are refused outside the limits, on
+// a new identity and on an edit, and nothing is stored when they are.
+func TestIdentityFormRefusesAmountsOutsideTheLimits(t *testing.T) {
+	a := newAdminOn(t, t.TempDir(), "pay.example")
+	defer a.svc.Close()
+	form := a.page("/identities/new")
+	for _, want := range []string{"Minimum payment accepted (sats)", "Maximum payment accepted (sats)", `name="max_sat" value="1000000" min="1" max="10000000"`} {
+		if !strings.Contains(form, want) {
+			t.Errorf("the form lacks %q", want)
+		}
+	}
+	try := func(min, max string) *httptest.ResponseRecorder {
+		return a.post("/identities", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "min_sat": {min}, "max_sat": {max}, "comment_allowed": {"0"}})
+	}
+	for _, c := range []struct{ min, max, want string }{
+		{"0", "1000", "the minimum payment accepted (sats) must be a whole number from 1 to 10,000,000"},
+		{"-5", "1000", "the minimum payment accepted (sats)"},
+		{"1", "10000001", "the maximum payment accepted (sats) must be a whole number from 1 to 10,000,000"},
+		{"1", "9223372036854775807", "the maximum payment accepted (sats)"},
+		{"500", "100", "below the minimum"},
+		{"", "1000", "the minimum payment accepted (sats)"},
+		{"1", "1.5", "the maximum payment accepted (sats)"},
+		{"1", "lots", "the maximum payment accepted (sats)"},
+	} {
+		rec := try(c.min, c.max)
+		if rec.Code == http.StatusSeeOther || !strings.Contains(rec.Body.String(), c.want) {
+			t.Errorf("min %q max %q: status %d, want the form back saying %q", c.min, c.max, rec.Code, c.want)
+		}
+	}
+	if ids, _ := a.svc.Store().ListIdentities(); len(ids) != 0 {
+		t.Fatalf("a refused identity was stored: %d", len(ids))
+	}
+	// The limits themselves are accepted.
+	rec := try("1", "10000000")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("1..10,000,000 sats refused: %d %s", rec.Code, rec.Body.String())
+	}
+	loc := rec.Header().Get("Location")
+	id, _ := a.svc.Store().GetIdentity(strings.TrimPrefix(loc, "/identities/"))
+	if id == nil || id.MinSendableMsat != 1000 || id.MaxSendableMsat != 10_000_000_000 {
+		t.Fatalf("stored range: %+v", id)
+	}
+
+	// An edit past the ceiling is refused, says why, and changes nothing.
+	a.post(loc+"/update", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "display_name": {"changed"}, "min_sat": {"1"}, "max_sat": {"20000000"}, "comment_allowed": {"0"}})
+	if page := a.page(loc); !strings.Contains(page, "Not saved") || !strings.Contains(page, "from 1 to 10,000,000") {
+		t.Error("the refused edit is not reported")
+	}
+	if got, _ := a.svc.Store().GetIdentity(id.ID); got.MaxSendableMsat != 10_000_000_000 || got.DisplayName == "changed" {
+		t.Fatalf("the refused edit was stored: %+v", got)
+	}
+
+	// A range an earlier build stored past the ceiling: the form shows it,
+	// and saving the form with it still there is refused, so an edit is
+	// when it gets corrected.
+	id.MaxSendableMsat = 21_000_000_000
+	if err := a.svc.Store().PutIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	a.post(loc+"/update", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "display_name": {"changed"}, "min_sat": {"1"}, "max_sat": {"21000000"}, "comment_allowed": {"0"}})
+	if page := a.page(loc); !strings.Contains(page, "from 1 to 10,000,000") {
+		t.Error("saving an old range past the ceiling is not refused")
+	}
+	if got, _ := a.svc.Store().GetIdentity(id.ID); got.DisplayName == "changed" {
+		t.Fatal("the form was saved with a range past the ceiling")
+	}
+
+	// An old range with both ends inside the limits but the wrong way
+	// round. Core does not look at a range that has not changed, so the
+	// form is what refuses it.
+	id.MinSendableMsat, id.MaxSendableMsat = 5_000_000, 100_000
+	if err := a.svc.Store().PutIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	a.post(loc+"/update", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "display_name": {"changed"}, "min_sat": {"5000"}, "max_sat": {"100"}, "comment_allowed": {"0"}})
+	if page := a.page(loc); !strings.Contains(page, "below the minimum") {
+		t.Error("saving an old inverted range is not refused")
+	}
+	if got, _ := a.svc.Store().GetIdentity(id.ID); got.DisplayName == "changed" {
+		t.Fatal("the form was saved with an inverted range")
+	}
+}

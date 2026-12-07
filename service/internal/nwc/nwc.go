@@ -660,8 +660,7 @@ func (s *Service) payInvoice(ctx context.Context, id *store.Identity, conn *stor
 }
 
 // metadataObject returns an app's `metadata` as compact JSON if it is a
-// non-empty JSON object of at most core.MaxMetadata characters, and ""
-// otherwise (NWC-06: larger metadata must be dropped).
+// non-empty JSON object of at most core.MaxMetadata bytes, and "" otherwise.
 func metadataObject(meta json.RawMessage) string {
 	if len(meta) == 0 {
 		return ""

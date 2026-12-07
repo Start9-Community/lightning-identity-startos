@@ -7,6 +7,12 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
+// Inclusive bounds on the operator's invoice expiry setting.
+const (
+	MinInvoiceExpirySeconds = 60
+	MaxInvoiceExpirySeconds = 7 * 24 * 3600
+)
+
 // DefaultSettings is what applies until the operator saves settings: route
 // hints on (a node with only unannounced channels is otherwise unpayable),
 // self-pay on (the LNbits default people expect), expiry from the config,
@@ -52,7 +58,7 @@ func (s *Service) Settings() store.Settings {
 
 // UpdateSettings validates and stores operator settings.
 func (s *Service) UpdateSettings(st store.Settings) error {
-	if st.InvoiceExpirySeconds < 60 || st.InvoiceExpirySeconds > 7*24*3600 {
+	if st.InvoiceExpirySeconds < MinInvoiceExpirySeconds || st.InvoiceExpirySeconds > MaxInvoiceExpirySeconds {
 		return errors.New("invoice expiry must be between 1 minute and 7 days")
 	}
 	if st.FeeLimitPPM < 0 || st.FeeLimitPPM > MaxFeeLimitPPM {

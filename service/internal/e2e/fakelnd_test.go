@@ -245,7 +245,7 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 			http.Error(w, `{"code":5,"message":"unable to locate invoice"}`, 404)
 			return
 		}
-		writeJSON(w, inv.json())
+		writeJSON(w, f.row(inv))
 	})
 	mux.HandleFunc("/v2/invoices/cancel", func(w http.ResponseWriter, r *http.Request) {
 		if !f.auth(w, r) {
@@ -316,7 +316,7 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 			case <-r.Context().Done():
 				return
 			case inv := <-f.settled:
-				b, _ := json.Marshal(map[string]any{"result": inv.json()})
+				b, _ := json.Marshal(map[string]any{"result": f.row(inv)})
 				_, _ = w.Write(append(b, '\n'))
 				fl.Flush()
 			}
@@ -502,6 +502,14 @@ func (f *fakeLND) counts(hash string) (lookups, subscribes int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lookups[hash], f.subscribes
+}
+
+// row is an invoice as LND reports it, read under the lock: a test settles
+// invoices while requests for them are being answered.
+func (f *fakeLND) row(inv *fakeInvoiceRow) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return inv.json()
 }
 
 func (i *fakeInvoiceRow) json() map[string]any {

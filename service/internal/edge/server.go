@@ -124,7 +124,7 @@ func logHost(r *http.Request) string {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ip := httpx.ClientIP(r)
 	key := httpx.RateKey(ip)
-	local := fromThisHost(r) // core, over loopback: not a client to be limited
+	local := httpx.FromThisHost(r)
 	if !local {
 		// A blocked scanner is refused before anything else and without a
 		// log line: the block itself was logged, once.

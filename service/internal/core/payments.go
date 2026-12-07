@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
@@ -80,12 +81,7 @@ func (s *Service) spendLND() (*lnd.Client, error) {
 	return c, nil
 }
 
-// PayInvoice pays a bolt11 on behalf of a connection, within the connection's
-// budget, through the spend credential, and records the outcome.
-// MaxMetadata bounds the metadata an app may attach to a payment or an
-// invoice: 4096 characters, the limit the NWC metadata conventions (NWC-06)
-// set so that a transaction stays small enough to relay. Larger metadata is
-// dropped, as that spec requires.
+// MaxMetadata limits the size in bytes of serialized NWC metadata.
 const MaxMetadata = 4096
 
 // PayInvoice pays bolt11 for a connection. metadata is the paying app's own
@@ -402,14 +398,18 @@ func (s *Service) Balance(identityID string) (store.Balance, error) {
 	return s.store.IdentityBalance(identityID)
 }
 
-// Adjust credits (positive) or debits (negative) an identity's balance. It is
-// bookkeeping only: nothing moves on the node, and the sum of all identity
-// balances is not checked against the node's liquidity, so a credited
-// identity can still hit INSUFFICIENT_BALANCE at LND. Taken under the spend
-// lock so a debit cannot race a payment's balance check.
+// MaxLedgerMsat bounds each adjustment and an identity's net adjustment total.
+const MaxLedgerMsat = amount.SupplyMsat
+
+// Adjust credits or debits an identity's balance without moving funds on LND.
+// It serializes with payment balance checks. A representable legacy
+// adjustment total outside the limit may only move toward it.
 func (s *Service) Adjust(id *store.Identity, amountMsat int64, note string) (*store.Adjustment, error) {
 	if amountMsat == 0 {
 		return nil, errors.New("amount must not be zero")
+	}
+	if amountMsat > MaxLedgerMsat || amountMsat < -MaxLedgerMsat {
+		return nil, errors.New("that is more bitcoin than exists")
 	}
 	note = strings.TrimSpace(note)
 	if len(note) > 200 {
@@ -418,6 +418,14 @@ func (s *Service) Adjust(id *store.Identity, amountMsat int64, note string) (*st
 	a := &store.Adjustment{ID: newID(), IdentityID: id.ID, AmountMsat: amountMsat, Note: note, CreatedAt: time.Now().UTC()}
 	spendMu.Lock()
 	defer spendMu.Unlock()
+	bal, err := s.store.IdentityBalance(id.ID)
+	if err != nil {
+		return nil, err
+	}
+	if amountMsat > 0 && bal.Adjusted > MaxLedgerMsat-amountMsat ||
+		amountMsat < 0 && bal.Adjusted < -MaxLedgerMsat-amountMsat {
+		return nil, errors.New("this identity's adjustments would add up to more bitcoin than exists")
+	}
 	if err := s.store.PutAdjustment(a); err != nil {
 		return nil, err
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
@@ -400,6 +401,9 @@ func (s *Service) NewIdentity(domain, name, displayName, userPubkey string, nip0
 	if err := s.checkDomain(domain); err != nil {
 		return nil, err
 	}
+	if err := lnurl.CheckBounds(minMsat, maxMsat); err != nil {
+		return nil, err
+	}
 	name = strings.ToLower(strings.TrimSpace(name))
 	if !identity.ValidName(name) {
 		return nil, errors.New("name may contain only a-z, 0-9, dot, underscore and dash (or be `_`)")
@@ -453,11 +457,18 @@ func (s *Service) NewIdentity(domain, name, displayName, userPubkey string, nip0
 // UpdateIdentity stores an edited identity and republishes the document. An
 // identity may be moved to another served domain, which changes its address;
 // it may also stay on a domain the service no longer answers for, since that
-// is where it was put and moving it is the operator's decision.
+// is where it was put and moving it is the operator's decision. Unchanged
+// legacy payment bounds do not block unrelated updates such as key rotation.
 func (s *Service) UpdateIdentity(id *store.Identity) error {
 	id.Domain = strings.ToLower(strings.TrimSpace(id.Domain))
-	if old, err := s.store.GetIdentity(id.ID); err != nil || old.Domain != id.Domain {
+	old, err := s.store.GetIdentity(id.ID)
+	if err != nil || old.Domain != id.Domain {
 		if err := s.checkDomain(id.Domain); err != nil {
+			return err
+		}
+	}
+	if err != nil || old.MinSendableMsat != id.MinSendableMsat || old.MaxSendableMsat != id.MaxSendableMsat {
+		if err := lnurl.CheckBounds(id.MinSendableMsat, id.MaxSendableMsat); err != nil {
 			return err
 		}
 	}

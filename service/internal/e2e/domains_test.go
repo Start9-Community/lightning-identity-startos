@@ -389,4 +389,22 @@ func TestTwoDomainsOneName(t *testing.T) {
 	if code := get(baseA+"/lnurlp/alice/verify/"+hashB, nil); code != 404 {
 		t.Errorf("an invoice with no recorded address verifies on another domain: %d", code)
 	}
+
+	legacy := newOn("a.test", "legacy")
+	legacy.MinSendableMsat, legacy.MaxSendableMsat = 11_000_000_000, 12_000_000_000
+	if err := svc.Store().PutIdentity(legacy); err != nil {
+		t.Fatal(err)
+	}
+	svc.PublishIdentities()
+	waitFor(t, "edge receives the legacy range", 5*time.Second, func() bool {
+		entry := ids.Doc().Find("a.test", "legacy")
+		return entry != nil && entry.MinMsat == legacy.MinSendableMsat
+	})
+	var legacyPay lnurl.PayResponse
+	if code := get(baseA+"/.well-known/lnurlp/legacy", &legacyPay); code != 200 || legacyPay.MinSendable != 10_000_000_000 || legacyPay.MaxSendable != 10_000_000_000 {
+		t.Fatalf("legacy payment range: %d %+v", code, legacyPay)
+	}
+	if code := get(legacyPay.Callback+"?amount=10000000000", nil); code != 200 {
+		t.Fatalf("core did not honor the advertised legacy payment range: %d", code)
+	}
 }

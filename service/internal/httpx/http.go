@@ -41,6 +41,20 @@ func ClientIP(r *http.Request) string {
 	return host
 }
 
+// FromThisHost identifies direct loopback requests. StartOS must set
+// X-Forwarded-For on every forwarded request received over loopback.
+func FromThisHost(r *http.Request) bool {
+	if r == nil || r.Header.Get("X-Forwarded-For") != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 // RateKey is what a per-client limit is keyed on: an IPv4 address as it is,
 // an IPv6 address by its /64. One IPv6 subscriber is handed a whole /64 and
 // can send each request from a different address in it, so limiting single

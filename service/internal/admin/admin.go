@@ -6,6 +6,7 @@ package admin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"embed"
@@ -27,9 +28,12 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	qrcode "github.com/skip2/go-qrcode"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/httpx"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/numfmt"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/pw"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
@@ -45,24 +49,11 @@ var templateFS embed.FS
 //go:embed static/icon.svg
 var iconSVG []byte
 
-// groupDigits writes n with thousands separators: 1234567 -> "1,234,567".
-func groupDigits(n int64) string {
-	s := strconv.FormatInt(n, 10)
-	if n < 0 {
-		return "-" + groupDigits(-n)
-	}
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	return s
-}
-
-// sats writes an amount the way wallets do: "1 sat", "0 sats", "21,000 sats".
 func sats(n int64) string {
 	if n == 1 {
 		return "1 sat"
 	}
-	return groupDigits(n) + " sats"
+	return numfmt.GroupDigits(n) + " sats"
 }
 
 // signedSats is sats for an amount that may be negative (a balance after a
@@ -146,10 +137,11 @@ type Options struct {
 
 // Server is the admin HTTP handler.
 type Server struct {
-	o     Options
-	mux   *http.ServeMux
-	tmpl  *template.Template
-	login *httpx.Limiter
+	o         Options
+	mux       *http.ServeMux
+	tmpl      *template.Template
+	login     *httpx.Limiter
+	hashSlots chan struct{}
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -180,9 +172,18 @@ func New(o Options) (*Server, error) {
 			}
 			return "+" + sats(v/1000)
 		},
-		"div1000": func(v int64) int64 { return v / 1000 },
-		"div60":   func(v int64) int64 { return v / 60 },
-		"pct":     func(ppm int64) string { return strconv.FormatFloat(float64(ppm)/10_000, 'f', -1, 64) },
+		"div1000":           func(v int64) int64 { return v / amount.MsatsPerSat },
+		"div60":             func(v int64) int64 { return v / 60 },
+		"pct":               func(ppm int64) string { return strconv.FormatFloat(float64(ppm)/ppmPerPercent, 'f', -1, 64) },
+		"minPaySats":        func() int64 { return minPaySats },
+		"maxPaySats":        func() int64 { return maxPaySats },
+		"maxCommentAllowed": func() int { return lnurl.MaxCommentAllowed },
+		"maxSupplySats":     func() int64 { return amount.SupplySats },
+		"maxConnectionDays": func() int { return maxConnectionDays },
+		"minExpiryMinutes":  func() int64 { return minExpiryMinutes },
+		"maxExpiryMinutes":  func() int64 { return maxExpiryMinutes },
+		"maxFeePercent":     func() float64 { return maxFeePercent },
+		"maxFeeFloorSats":   func() int64 { return maxFeeFloorSats },
 		"int64": func(v any) int64 {
 			switch n := v.(type) {
 			case float64:
@@ -246,7 +247,11 @@ func New(o Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{o: o, mux: http.NewServeMux(), tmpl: tmpl, login: httpx.NewLimiter(10, 10), sessions: map[string]time.Time{}, flashes: map[string]flash{}}
+	s := &Server{
+		o: o, mux: http.NewServeMux(), tmpl: tmpl,
+		login: httpx.NewLimiter(10, 10), hashSlots: make(chan struct{}, 2),
+		sessions: map[string]time.Time{}, flashes: map[string]flash{},
+	}
 	s.mux.HandleFunc("GET /login", s.loginPage)
 	s.mux.HandleFunc("POST /login", s.loginPost)
 	s.mux.HandleFunc("POST /logout", s.auth(s.logout))
@@ -296,9 +301,15 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
-		if r.Method == http.MethodPost && !sameOrigin(r) {
-			http.Error(w, "cross-site request refused", http.StatusForbidden)
-			return
+		if r.Method == http.MethodPost {
+			if !sameOrigin(r) {
+				http.Error(w, "cross-site request refused", http.StatusForbidden)
+				return
+			}
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "could not read the form", http.StatusBadRequest)
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -345,18 +356,40 @@ func (s *Server) sessionToken(r *http.Request) string {
 	return c.Value
 }
 
+// StartOS terminates browser TLS and sets X-Forwarded-Proto.
+func writeSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
+	secure := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode, MaxAge: maxAge})
+}
+
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "login.html", map[string]any{"NoPassword": s.o.PasswordHash == "", "HideLogout": true})
 }
 
+// Bounds concurrent scrypt work independently of client address.
+func (s *Server) checkPassword(password string) (match, busy bool) {
+	select {
+	case s.hashSlots <- struct{}{}:
+		defer func() { <-s.hashSlots }()
+		return s.o.PasswordHash != "" && pw.Verify(s.o.PasswordHash, password), false
+	default:
+		return false, true
+	}
+}
+
 func (s *Server) loginPost(w http.ResponseWriter, r *http.Request) {
-	ip := httpx.ClientIP(r)
-	if !s.login.Allow(ip) || !s.login.Allow("*") {
+	if !s.login.Allow(httpx.ClientIP(r)) {
 		time.Sleep(2 * time.Second)
 		s.render(w, "login.html", map[string]any{"Error": "Too many attempts. Wait a minute and try again.", "HideLogout": true})
 		return
 	}
-	if s.o.PasswordHash == "" || !pw.Verify(s.o.PasswordHash, r.FormValue("password")) {
+	match, busy := s.checkPassword(r.FormValue("password"))
+	if busy {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Sign-in is busy. Try again shortly.", http.StatusServiceUnavailable)
+		return
+	}
+	if !match {
 		time.Sleep(500 * time.Millisecond)
 		s.render(w, "login.html", map[string]any{"Error": "Wrong password.", "HideLogout": true})
 		return
@@ -372,7 +405,7 @@ func (s *Server) loginPost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions[token] = time.Now().Add(sessionTTL)
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+	writeSessionCookie(w, r, token, int(sessionTTL.Seconds()))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -382,7 +415,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	delete(s.sessions, tok)
 	delete(s.flashes, tok)
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	writeSessionCookie(w, r, "", -1)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -673,10 +706,20 @@ func parseIdentityForm(r *http.Request, id *store.Identity) error {
 	}
 	id.UserPubkey = pk
 	id.NIP05Enabled = r.FormValue("nip05") == "on" && pk != ""
-	min, _ := strconv.ParseInt(r.FormValue("min_sat"), 10, 64)
-	max, _ := strconv.ParseInt(r.FormValue("max_sat"), 10, 64)
-	id.MinSendableMsat, id.MaxSendableMsat = min*1000, max*1000
-	id.CommentAllowed, _ = strconv.Atoi(r.FormValue("comment_allowed"))
+	minSat, minErr := formWhole(r, "min_sat", "the minimum payment accepted (sats)", minPaySats, maxPaySats)
+	maxSat, maxErr := formWhole(r, "max_sat", "the maximum payment accepted (sats)", minPaySats, maxPaySats)
+	if err := cmp.Or(minErr, maxErr); err != nil {
+		return err
+	}
+	id.MinSendableMsat, id.MaxSendableMsat = minSat*amount.MsatsPerSat, maxSat*amount.MsatsPerSat
+	if err := lnurl.CheckBounds(id.MinSendableMsat, id.MaxSendableMsat); err != nil {
+		return err
+	}
+	comment, err := formOptionalWhole(r, "comment_allowed", "the comment length allowed", lnurl.MaxCommentAllowed)
+	if err != nil {
+		return err
+	}
+	id.CommentAllowed = int(comment)
 	id.Relays = nil
 	for _, line := range strings.Split(r.FormValue("relays"), "\n") {
 		if l := strings.TrimSpace(line); l != "" {
@@ -771,13 +814,13 @@ func (s *Server) identityAdjust(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	sat, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("amount_sat")), 10, 64)
-	if err != nil || sat <= 0 {
-		s.setFlash(r, flash{Title: "Not adjusted", Message: "Enter a whole number of sats greater than zero.", Error: true})
+	sat, err := formWhole(r, "amount_sat", "the adjustment amount (sats)", 1, amount.SupplySats)
+	if err != nil {
+		s.setFlash(r, flash{Title: "Not adjusted", Message: err.Error(), Error: true})
 		http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
 		return
 	}
-	msat := sat * 1000
+	msat := sat * amount.MsatsPerSat
 	verb := "credited"
 	if r.FormValue("direction") == "debit" {
 		msat, verb = -msat, "debited"
@@ -849,8 +892,14 @@ func (s *Server) connectionCreate(w http.ResponseWriter, r *http.Request) {
 	if len(methods) == 0 {
 		methods = []string{"get_info", "make_invoice", "lookup_invoice", "list_transactions"}
 	}
-	budgetSat, _ := strconv.ParseInt(r.FormValue("budget_sat"), 10, 64)
-	maxPaySat, _ := strconv.ParseInt(r.FormValue("max_pay_sat"), 10, 64)
+	budgetSat, budgetErr := formOptionalWhole(r, "budget_sat", "the budget (sats)", amount.SupplySats)
+	maxPaySat, maxPayErr := formOptionalWhole(r, "max_pay_sat", "the per-payment limit (sats)", amount.SupplySats)
+	days, daysErr := formOptionalWhole(r, "expires_days", "the number of days until it expires", maxConnectionDays)
+	if err := cmp.Or(budgetErr, maxPayErr, daysErr); err != nil {
+		s.setFlash(r, flash{Title: "Connection not created", Message: err.Error(), Error: true})
+		http.Redirect(w, r, "/identities/"+id.ID, http.StatusSeeOther)
+		return
+	}
 	period := r.FormValue("budget_period")
 	switch period {
 	case store.PeriodDaily, store.PeriodWeekly, store.PeriodMonthly, store.PeriodYearly, store.PeriodNever:
@@ -866,12 +915,12 @@ func (s *Server) connectionCreate(w http.ResponseWriter, r *http.Request) {
 		ClientPubkey: clientPK,
 		Methods:      methods,
 		Notify:       r.FormValue("notify") == "on",
-		BudgetMsat:   budgetSat * 1000,
+		BudgetMsat:   budgetSat * amount.MsatsPerSat,
 		BudgetPeriod: period,
-		MaxPayMsat:   maxPaySat * 1000,
+		MaxPayMsat:   maxPaySat * amount.MsatsPerSat,
 		CreatedAt:    time.Now().UTC(),
 	}
-	if days, _ := strconv.Atoi(r.FormValue("expires_days")); days > 0 {
+	if days > 0 {
 		t := time.Now().Add(time.Duration(days) * 24 * time.Hour).UTC()
 		conn.ExpiresAt = &t
 	}
@@ -921,11 +970,14 @@ func newID() string {
 }
 
 func (s *Server) settingsUpdate(w http.ResponseWriter, r *http.Request) {
-	minutes, _ := strconv.ParseInt(strings.TrimSpace(r.FormValue("expiry_minutes")), 10, 64)
-	pct, perr := strconv.ParseFloat(strings.TrimSpace(r.FormValue("fee_percent")), 64)
-	minSat, merr := strconv.ParseInt(strings.TrimSpace(r.FormValue("fee_min_sat")), 10, 64)
-	if perr != nil || merr != nil || math.IsNaN(pct) || pct < 0 || pct > 100 {
-		s.setFlash(r, flash{Title: "Settings not saved", Message: "The fee limit needs a percentage and a whole number of sats.", Error: true})
+	minutes, expiryErr := formWhole(r, "expiry_minutes", "invoice expiry (minutes)", minExpiryMinutes, maxExpiryMinutes)
+	minSat, floorErr := formWhole(r, "fee_min_sat", "the minimum fee limit (sats)", 0, maxFeeFloorSats)
+	pct, percentErr := strconv.ParseFloat(strings.TrimSpace(r.PostFormValue("fee_percent")), 64)
+	if percentErr != nil || math.IsNaN(pct) || pct < 0 || pct > maxFeePercent {
+		percentErr = fmt.Errorf("the fee limit must be between 0 and %g percent", maxFeePercent)
+	}
+	if err := cmp.Or(expiryErr, percentErr, floorErr); err != nil {
+		s.setFlash(r, flash{Title: "Settings not saved", Message: err.Error(), Error: true})
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -933,8 +985,8 @@ func (s *Server) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 		RouteHints:           r.FormValue("route_hints") == "on",
 		SelfPay:              r.FormValue("self_pay") == "on",
 		InvoiceExpirySeconds: minutes * 60,
-		FeeLimitPPM:          int64(math.Round(pct * 10_000)),
-		FeeLimitMinMsat:      minSat * 1000,
+		FeeLimitPPM:          int64(math.Round(pct * ppmPerPercent)),
+		FeeLimitMinMsat:      minSat * amount.MsatsPerSat,
 	}
 	if err := s.o.Core.UpdateSettings(st); err != nil {
 		s.setFlash(r, flash{Title: "Settings not saved", Message: err.Error(), Error: true})
@@ -945,11 +997,16 @@ func (s *Server) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sendingLowerCaps(w http.ResponseWriter, r *http.Request) {
-	maxPay, _ := strconv.ParseInt(r.FormValue("max_pay_sat"), 10, 64)
-	max24, _ := strconv.ParseInt(r.FormValue("max_24h_sat"), 10, 64)
+	maxPay, payErr := formWhole(r, "max_pay_sat", "the per-payment cap (sats)", 0, amount.SupplySats)
+	max24, dailyErr := formWhole(r, "max_24h_sat", "the 24-hour cap (sats)", 0, amount.SupplySats)
+	if err := cmp.Or(payErr, dailyErr); err != nil {
+		s.setFlash(r, flash{Title: "Caps not changed", Message: err.Error(), Error: true})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if _, err := s.o.Core.LowerCaps(ctx, maxPay*1000, max24*1000); err != nil {
+	if _, err := s.o.Core.LowerCaps(ctx, maxPay*amount.MsatsPerSat, max24*amount.MsatsPerSat); err != nil {
 		s.setFlash(r, flash{Title: "Caps not changed", Message: err.Error(), Error: true})
 	} else {
 		s.setFlash(r, flash{Title: "Caps lowered", Message: "The guard now enforces the new limits."})
