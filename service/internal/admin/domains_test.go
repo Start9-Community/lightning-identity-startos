@@ -351,4 +351,19 @@ func TestIdentityFormRefusesAmountsOutsideTheLimits(t *testing.T) {
 	if got, _ := a.svc.Store().GetIdentity(id.ID); got.DisplayName == "changed" {
 		t.Fatal("the form was saved with a range past the ceiling")
 	}
+
+	// An old range with both ends inside the limits but the wrong way
+	// round. Core does not look at a range that has not changed, so the
+	// form is what refuses it.
+	id.MinSendableMsat, id.MaxSendableMsat = 5_000_000, 100_000
+	if err := a.svc.Store().PutIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	a.post(loc+"/update", url.Values{"name": {"alice"}, "domain": {"pay.example"}, "display_name": {"changed"}, "min_sat": {"5000"}, "max_sat": {"100"}, "comment_allowed": {"0"}})
+	if page := a.page(loc); !strings.Contains(page, "below the minimum") {
+		t.Error("saving an old inverted range is not refused")
+	}
+	if got, _ := a.svc.Store().GetIdentity(id.ID); got.DisplayName == "changed" {
+		t.Fatal("the form was saved with an inverted range")
+	}
 }

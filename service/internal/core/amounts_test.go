@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
@@ -63,6 +64,22 @@ func TestIdentityAmountsAreRefusedOutsideTheLimits(t *testing.T) {
 	old.MaxSendableMsat = 15_000_000_000
 	if err := s.UpdateIdentity(old); err == nil {
 		t.Fatal("an old range was changed to another one past the ceiling")
+	}
+}
+
+// Core holds an invoice to the identity's own range, whoever asks: edge
+// checks the amount first, but core is the one that creates the invoice.
+func TestInvoiceAmountOutsideTheIdentitysRangeIsRefused(t *testing.T) {
+	s := domainsCore(t, t.TempDir(), "", "https://pay.example")
+	defer s.Close()
+	if _, err := s.NewIdentity("pay.example", "alice", "", "", false, 5_000, 50_000, 0, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, msat := range []int64{4_000, 51_000} {
+		_, err := s.CreateInvoice(context.Background(), CreateInvoiceParams{Identity: "alice", Domain: "pay.example", AmountMsat: msat, Source: "lnurl"})
+		if err == nil || !strings.Contains(err.Error(), "amount must be between 5000 and 50000 msat") {
+			t.Errorf("an invoice for %d msat on a 5000..50000 identity: %v", msat, err)
+		}
 	}
 }
 
