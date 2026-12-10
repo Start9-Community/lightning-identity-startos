@@ -60,6 +60,8 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   only when the invoice submitted is the invoice issued, never one that shares its hash.
 - The guard tracks a payment by its invoice's payment hash. Any `SendPaymentV2` field that
   could make LND file the payment under another id (`amp`, `dest`, `payment_hash`,
-  `payment_addr`) is refused; a new field of that kind needs the same.
+  `payment_addr`) is refused; a new field of that kind needs the same. A reservation is
+  settled only by its own `SendPaymentV2` stream naming its payment hash, or by asking LND
+  about that hash; never by a request id alone, which LND reuses after a restart.
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

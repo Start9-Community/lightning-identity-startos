@@ -85,16 +85,41 @@ func (g *Guard) loadState() error {
 	// Reservations from before the restart come back under ids no live
 	// request can have; nothing will ever resolve them by id, so they age
 	// into the ledger as spent unless a lookup on LND says otherwise.
-	for i, r := range st.Reservations {
+	for _, r := range st.Reservations {
 		if r.Msat > 0 {
-			g.reservations[restoredIDBase+uint64(i)] = &reservation{msat: r.Msat, at: r.At, hash: r.Hash, unsure: true}
+			g.holdLocked(&reservation{msat: r.Msat, at: r.At, hash: r.Hash})
 		}
 	}
 	return nil
 }
 
-// restoredIDBase keeps reloaded reservations clear of LND's request ids.
-const restoredIDBase = uint64(1) << 62
+// heldIDBase is where reservations go that no request id of LND's may
+// reach: far above any id LND will count to.
+const heldIDBase = uint64(1) << 62
+
+// holdLocked files a reservation under an id of the guard's own and marks it
+// unsure. From then on nothing LND sends can resolve it, or replace it, by
+// request id: only LND's record of the payment decides what becomes of it.
+func (g *Guard) holdLocked(r *reservation) {
+	r.unsure = true
+	g.reservations[heldIDBase+g.held] = r
+	g.held++
+}
+
+// holdAllLocked does that to every reservation still filed under one of
+// LND's request ids. LND numbers requests from 1 each time it starts, so
+// after a new registration an id the guard holds may be handed out again,
+// to a request that has nothing to do with the payment reserved under it.
+func (g *Guard) holdAllLocked() (moved int) {
+	for id, r := range g.reservations {
+		if id < heldIDBase {
+			delete(g.reservations, id)
+			g.holdLocked(r)
+			moved++
+		}
+	}
+	return moved
+}
 
 // saveState persists under the state lock (callers hold it).
 func (g *Guard) saveStateLocked() error {

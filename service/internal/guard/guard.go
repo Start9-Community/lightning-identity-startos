@@ -106,6 +106,12 @@ type Config struct {
 	Log              *slog.Logger
 	// Exit replaces os.Exit, for tests.
 	Exit func(code int)
+	// LookupEvery is how often the guard asks LND what became of the
+	// payments it holds reservations for, and LookupAfter how old a
+	// reservation must be before it is asked about without a reason to
+	// doubt it. Zero means a minute each.
+	LookupEvery time.Duration
+	LookupAfter time.Duration
 }
 
 // Status is what the guard reports about itself; the same document is written
@@ -157,6 +163,9 @@ type Guard struct {
 	stateMu      sync.Mutex
 	state        State
 	reservations map[uint64]*reservation
+	// held counts the reservations that have been moved out of LND's range
+	// of request ids (heldIDBase), each to an id nothing else will use.
+	held uint64
 	// spendRevokeOwed: sending has been turned off since the spend root
 	// key was last deleted at LND, so it must be deleted before anything
 	// else is baked under it. Not persisted: a restart deletes both keys.
@@ -176,6 +185,12 @@ type Guard struct {
 func New(cfg Config) (*Guard, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
+	}
+	if cfg.LookupEvery <= 0 {
+		cfg.LookupEvery = time.Minute
+	}
+	if cfg.LookupAfter <= 0 {
+		cfg.LookupAfter = time.Minute
 	}
 	for _, d := range []string{cfg.CredentialsDir, cfg.StateDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {

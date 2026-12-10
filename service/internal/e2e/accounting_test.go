@@ -52,6 +52,9 @@ func newSendingRig(t *testing.T, maxPayMsat, max24hMsat int64) *sendingRig {
 		LNDRestURL: lndFake.srv.URL, LNDGRPCAddress: grpcFake.addr, LNDCAFile: lndFake.caFile, AdminMacaroon: lndFake.adminMacaroonFile(t, dir),
 		CredentialsDir: credDir, StateDir: guardDir, SocketPath: filepath.Join(sockDir, "g.sock"),
 		AllowedUIDs: []uint32{me}, IPRange: cidr, Log: logger,
+		// Fast enough to watch: the guard asks LND about a reservation
+		// once it is 300 ms old, ten times a second.
+		LookupEvery: 100 * time.Millisecond, LookupAfter: 300 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -154,13 +157,15 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 		t.Fatalf("balance must stay held while in flight: %+v", bal)
 	}
 
-	// The guard heard the stream end in an error (the caller hung up). That
-	// is not a verdict either: its window must keep the payment reserved.
-	waitFor(t, "guard keeps the reservation", 5*time.Second, func() bool {
-		gs, _ := r.svc.GuardStatus(r.ctx)
-		reserved, _ := gs["reserved_msat"].(float64)
-		return int64(reserved) == 40_400_000
-	})
+	// The guard heard nothing: LND says nothing to the middleware when a
+	// caller hangs up. It asks LND about the reservation itself, is told
+	// the payment is in flight, and keeps it reserved, however often it
+	// asks.
+	time.Sleep(time.Second)
+	gs, _ := r.svc.GuardStatus(r.ctx)
+	if reserved, _ := gs["reserved_msat"].(float64); int64(reserved) != 40_400_000 {
+		t.Fatalf("the guard holds %v msat for a payment in flight, want 40400000", gs["reserved_msat"])
+	}
 
 	// 2. The second spend of the same sats is refused by the ledger.
 	if code, msg := r.call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(40_000_000, false)}); code != nwc.ErrInsufficient {
@@ -188,10 +193,14 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 	if bal.Available != 50_000_000-40_001_000 || bal.InFlight != 0 {
 		t.Fatalf("balance after settlement: %+v", bal)
 	}
-	gs, _ := r.svc.GuardStatus(r.ctx)
-	if spent, _ := gs["spent_24h_msat"].(float64); int64(spent) != 40_001_000 {
-		t.Fatalf("guard window after settlement: spent_24h_msat=%v reserved_msat=%v", gs["spent_24h_msat"], gs["reserved_msat"])
-	}
+	// Nobody tells the guard that either. It finds out by asking, and
+	// counts what was actually paid.
+	waitFor(t, "guard counts the settled payment", 5*time.Second, func() bool {
+		gs, _ := r.svc.GuardStatus(r.ctx)
+		reserved, _ := gs["reserved_msat"].(float64)
+		spent, _ := gs["spent_24h_msat"].(float64)
+		return reserved == 0 && int64(spent) == 40_001_000
+	})
 
 	// 5. A held payment the recipient lets fail gives the balance back, but
 	// only once LND says so.
@@ -209,6 +218,14 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 	if bal, _ := r.svc.Balance(r.alice.ID); bal.Available != 50_000_000-40_001_000 {
 		t.Fatalf("balance after a failed hold: %+v", bal)
 	}
+	// And the guard gives the window back: a payment whose caller stopped
+	// waiting and that then failed is not counted as spent.
+	waitFor(t, "guard releases the failed payment", 5*time.Second, func() bool {
+		gs, _ := r.svc.GuardStatus(r.ctx)
+		reserved, _ := gs["reserved_msat"].(float64)
+		spent, _ := gs["spent_24h_msat"].(float64)
+		return reserved == 0 && int64(spent) == 40_001_000
+	})
 
 	// 6. An invoice this node already paid by other means (Zeus, say) is
 	// refused by LND before anything starts; the old payment must not be

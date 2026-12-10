@@ -42,10 +42,6 @@ var SpendMethods = []string{methodSendPayment, methodTrackPayment, methodDecodeP
 // pricer fails closed.
 var readOnlySpendMethods = map[string]bool{methodTrackPayment: true, methodDecodePayReq: true}
 
-// UnsureInterval is how often unsure reservations are looked up on LND. A
-// var so tests can shorten it.
-var UnsureInterval = time.Minute
-
 // reservationTTL bounds how long an in-flight payment holds budget before it
 // is committed as spent (the conservative outcome if LND never tells us).
 const reservationTTL = 15 * time.Minute
@@ -128,18 +124,25 @@ func (g *Guard) serveMiddleware(ctx context.Context) error {
 	if !first.GetRegComplete() {
 		return errors.New("LND did not confirm middleware registration")
 	}
+	// A new registration may be a new LND, counting its requests from 1
+	// again. Before the first of them can arrive, every reservation made
+	// under the last registration leaves LND's range of ids, so that none
+	// can be replaced, or resolved, by a request that merely has its number.
+	g.stateMu.Lock()
+	moved := g.holdAllLocked()
+	g.stateMu.Unlock()
 	g.setMiddleware(true)
-	g.log.Info("guard: middleware registered", "name", MiddlewareName)
-	// Unsure reservations (stream errors, a restart) are looked up on LND
-	// now and every minute, on their own goroutine: the stream loop below
-	// must never wait on anything but LND's next message.
+	g.log.Info("guard: middleware registered", "name", MiddlewareName, "reservations_carried_over", moved)
+	// Reservations are looked up on LND now and every minute, on their own
+	// goroutine: the stream loop below must never wait on anything but
+	// LND's next message.
 	rctx, stopResolver := context.WithCancel(ctx)
 	defer stopResolver()
 	go func() {
-		t := time.NewTicker(UnsureInterval)
+		t := time.NewTicker(g.cfg.LookupEvery)
 		defer t.Stop()
 		for {
-			g.resolveAllUnsure(rctx, conn)
+			g.resolveOutstanding(rctx, conn)
 			select {
 			case <-rctx.Done():
 				return
@@ -308,6 +311,12 @@ func (g *Guard) priceSendPayment(ctx context.Context, conn *lndgrpc.Conn, reques
 	if used+total > g.state.Max24hMsat {
 		return reject(fmt.Sprintf("guard: payment of %d msat would exceed the 24-hour cap (%d of %d msat already used)", total, used, g.state.Max24hMsat))
 	}
+	// Never over another reservation. holdAllLocked keeps ids from being
+	// reused, and if one is all the same, the earlier payment keeps its
+	// place in the window.
+	if old, taken := g.reservations[requestID]; taken {
+		g.holdLocked(old)
+	}
 	g.reservations[requestID] = &reservation{msat: total, at: now, hash: pr.GetPaymentHash()}
 	if err := g.saveStateLocked(); err != nil {
 		// A reservation that cannot be written down could be forgotten by a
@@ -345,12 +354,22 @@ func (g *Guard) expireReservationsLocked(now time.Time) {
 // streams back: SUCCEEDED commits amount + fee actually paid, FAILED releases.
 //
 // An error on the stream is not a verdict. LND sends one when the payment
-// was refused before it began, but also when the caller merely hung up —
-// and a caller that pays a hold invoice and hangs up has a payment in
-// flight that the recipient can still settle. Releasing on an error would
-// let that be repeated without limit. So an error only marks the
-// reservation unsure, and LND's own payment record decides.
+// was refused before it began, but also when the caller's deadline ran out
+// — and a caller that pays a hold invoice with a short deadline has a
+// payment in flight that the recipient can still settle. Releasing on an
+// error would let that be repeated without limit. So an error only marks
+// the reservation unsure, and LND's own payment record decides. (A caller
+// that simply hangs up produces no message at all: resolveOutstanding is
+// what finds out how that payment ended.)
 func (g *Guard) settleFromResponse(ctx context.Context, conn *lndgrpc.Conn, requestID uint64, msg *lnrpc.RPCMessage) {
+	// Only a payment's own stream speaks for it. TrackPaymentV2 answers
+	// with the same message type, about whatever payment its caller names,
+	// and its caller may be a compromised core: such an answer is never
+	// taken for the outcome of a reservation that happens to share its
+	// request id.
+	if msg.GetMethodFullUri() != methodSendPayment {
+		return
+	}
 	if msg.GetIsError() {
 		g.stateMu.Lock()
 		r, ok := g.reservations[requestID]
@@ -368,6 +387,18 @@ func (g *Guard) settleFromResponse(ctx context.Context, conn *lndgrpc.Conn, requ
 	}
 	var p lnrpc.Payment
 	if err := proto.Unmarshal(msg.GetSerialized(), &p); err != nil {
+		return
+	}
+	// And only about the payment that was reserved: an update that names
+	// another payment hash decides nothing here.
+	g.stateMu.Lock()
+	r, ok := g.reservations[requestID]
+	mine := ok && strings.EqualFold(r.hash, p.GetPaymentHash())
+	g.stateMu.Unlock()
+	if !mine {
+		if ok {
+			g.log.Warn("guard: a payment update does not match the reservation under its request id; ignored", "request_id", requestID, "hash", p.GetPaymentHash())
+		}
 		return
 	}
 	switch p.GetStatus() {
@@ -448,17 +479,27 @@ func (g *Guard) resolveUnsure(ctx context.Context, conn *lndgrpc.Conn, requestID
 	case p.GetStatus() == lnrpc.Payment_FAILED:
 		g.release(requestID, p.GetFailureReason().String())
 	default:
-		g.log.Info("guard: payment still in flight after its stream ended; it stays reserved", "request_id", requestID, "hash", hash, "status", p.GetStatus().String())
+		g.log.Info("guard: payment still in flight; it stays reserved", "request_id", requestID, "hash", hash, "status", p.GetStatus().String())
 	}
 }
 
-// resolveAllUnsure runs resolveUnsure over every unsure reservation: once
-// the middleware is up (restored reservations) and then periodically.
-func (g *Guard) resolveAllUnsure(ctx context.Context, conn *lndgrpc.Conn) {
+// resolveOutstanding asks LND about every reservation that needs asking
+// about: once the middleware is up, and then periodically.
+//
+// An unsure one always does. So does any reservation older than LookupAfter,
+// whatever the guard has or has not heard: LND says nothing to the
+// middleware when the caller of a payment stops waiting for it, and core
+// stops waiting after little more than a minute. Without this such a
+// payment would sit reserved until it aged into the ledger as spent, though
+// it had failed. A reservation is thus looked up many times before the
+// timer can commit it, and is committed unasked only while LND cannot be
+// asked or still calls the payment in flight.
+func (g *Guard) resolveOutstanding(ctx context.Context, conn *lndgrpc.Conn) {
+	now := time.Now()
 	g.stateMu.Lock()
 	var ids []uint64
 	for id, r := range g.reservations {
-		if r.unsure {
+		if r.unsure || now.Sub(r.at) > g.cfg.LookupAfter {
 			ids = append(ids, id)
 		}
 	}

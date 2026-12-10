@@ -19,6 +19,8 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip44"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
@@ -216,30 +218,15 @@ func TestGuardRefusesAMP(t *testing.T) {
 		t.Skip("e2e")
 	}
 	r := newSendingRig(t, 60_000_000, 120_000_000)
-	mac, err := os.ReadFile(filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca, _ := os.ReadFile(r.lnd.caFile)
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(ca)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
-
 	amp := makeFakeInvoice(40_000_000, false) + "xamp"
-	body, _ := json.Marshal(map[string]any{"payment_request": amp, "fee_limit_msat": "400000", "timeout_seconds": 60, "no_inflight_updates": true, "amp": true})
-	// The caller gives up after a moment, as one with a deadline would; the
-	// recipient goes on holding the payment.
-	ctx, cancel := context.WithTimeout(r.ctx, 500*time.Millisecond)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", r.lnd.srv.URL+"/v2/router/send", bytes.NewReader(body))
-	req.Header.Set("Grpc-Metadata-macaroon", hex.EncodeToString(mac))
-	resp, err := client.Do(req)
-	refused := false
-	if err == nil {
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		resp.Body.Close()
-		refused = strings.Contains(buf.String(), "guard:")
+	// The caller gives up after a moment; the recipient goes on holding
+	// the payment.
+	reply := r.sendDirect(t, map[string]any{"payment_request": amp, "fee_limit_msat": "400000", "amp": true}, "", 500*time.Millisecond)
+	refused := strings.Contains(reply, "guard:")
+	// The flag is refused on an invoice that is not an AMP invoice too:
+	// LND would ignore it there, and the guard does not rely on that.
+	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(1_000_000, false), "fee_limit_msat": "10000", "amp": true}, "", 2*time.Second); !strings.Contains(reply, "guard: AMP") {
+		t.Errorf("amp on an ordinary invoice: %q", reply)
 	}
 	if !refused {
 		// It was let through. Then at least the window must still hold it.
@@ -282,5 +269,168 @@ func TestSettledInvoiceReportsWhatWasPaid(t *testing.T) {
 	}
 	if bal := r.result(t, "get_balance", map[string]any{}); bal["balance"] != float64(1_500_000) {
 		t.Fatalf("balance %v, want what was paid", bal["balance"])
+	}
+}
+
+// sendDirect calls SendPaymentV2 on the node with the spend credential, as a
+// compromised core would: no ledger, no budgets, whatever fields it likes.
+// grpcTimeout, when set, is the caller's own deadline; hangUpAfter is how
+// long the caller waits before it simply goes away. It returns what the
+// node answered, or "" if the caller left first.
+func (r *sendingRig) sendDirect(t *testing.T, body map[string]any, grpcTimeout string, hangUpAfter time.Duration) string {
+	t.Helper()
+	mac, err := os.ReadFile(filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := os.ReadFile(r.lnd.caFile)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	defer client.CloseIdleConnections()
+	body["timeout_seconds"], body["no_inflight_updates"] = 60, true
+	raw, _ := json.Marshal(body)
+	ctx, cancel := context.WithTimeout(r.ctx, hangUpAfter)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", r.lnd.srv.URL+"/v2/router/send", bytes.NewReader(raw))
+	req.Header.Set("Grpc-Metadata-macaroon", hex.EncodeToString(mac))
+	if grpcTimeout != "" {
+		req.Header.Set("Grpc-Timeout", grpcTimeout)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	return buf.String()
+}
+
+// window is what the guard counts against the 24-hour cap: reserved, spent.
+func (r *sendingRig) window() (reserved, spent int64) {
+	gs, _ := r.svc.GuardStatus(r.ctx)
+	a, _ := gs["reserved_msat"].(float64)
+	b, _ := gs["spent_24h_msat"].(float64)
+	return int64(a), int64(b)
+}
+
+// LND numbers its requests from 1 each time it starts, and the guard files
+// a reservation under the number of the request that made it. A payment
+// still in flight when LND restarts must keep its place in the window when
+// a later request is handed the same number.
+func TestReservationOutlivesAReusedRequestID(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	held := func(msat int64) string {
+		inv := makeHoldInvoice(msat)
+		// The caller goes away at once; the recipient holds the payment.
+		r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "0"}, "", 300*time.Millisecond)
+		return strings.Split(inv, "x")[2]
+	}
+	reuse := func(id uint64) { // the next request LND numbers gets this id
+		r.grpc.mu.Lock()
+		r.grpc.nextReq = id - 1
+		r.grpc.mu.Unlock()
+	}
+	// A payment that failed, for later: request 1.
+	failed := makeFakeInvoice(1_000_000, true)
+	r.sendDirect(t, map[string]any{"payment_request": failed, "fee_limit_msat": "0"}, "", 5*time.Second)
+	first := held(10_000_000) // request 2
+	if reserved, _ := r.window(); reserved != 10_000_000 {
+		t.Fatalf("reserved %d msat after the first payment", reserved)
+	}
+
+	// The number comes round again, on a question about another payment:
+	// TrackPaymentV2 answers with the same kind of message a payment's own
+	// stream carries. That the other payment failed says nothing about
+	// the one reserved under this number.
+	direct, err := lnd.New(r.lnd.srv.URL, r.lnd.caFile, filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reuse(2)
+	if p, err := direct.TrackPayment(r.ctx, strings.Split(failed, "x")[2]); err != nil || p.Status != "FAILED" {
+		t.Fatalf("tracking the failed payment: %+v, %v", p, err)
+	}
+	if reserved, _ := r.window(); reserved != 10_000_000 {
+		t.Fatalf("an answer about another payment released a reservation: %d msat reserved, want 10000000", reserved)
+	}
+
+	// And again, on a new payment, while the guard's registration lasts.
+	reuse(2)
+	second := held(20_000_000)
+	if reserved, _ := r.window(); reserved != 30_000_000 {
+		t.Fatalf("a request with a reused number replaced a reservation: %d msat reserved, want 30000000", reserved)
+	}
+
+	// LND restarts: the registration ends, the count begins again, and the
+	// payments in flight stay in flight.
+	r.grpc.restart()
+	waitFor(t, "middleware gone", 5*time.Second, func() bool { return r.grpc.registered() == "" })
+	waitFor(t, "middleware registered again", 15*time.Second, func() bool { return r.grpc.registered() == guard.MiddlewareName })
+	third := held(5_000_000)
+	time.Sleep(time.Second) // several rounds of asking LND
+	if reserved, spent := r.window(); reserved != 35_000_000 || spent != 0 {
+		t.Fatalf("after a restart of LND: reserved %d, spent %d msat, want all three payments (35000000) reserved", reserved, spent)
+	}
+
+	// Each ends as LND says: two paid, one failed.
+	r.grpc.release(first, true)
+	r.grpc.release(second, false)
+	r.grpc.release(third, true)
+	waitFor(t, "the window follows LND", 5*time.Second, func() bool {
+		reserved, spent := r.window()
+		return reserved == 0 && spent == 10_001_000+5_001_000
+	})
+}
+
+// A caller's deadline is the one way LND reports an error to the middleware
+// while a payment is in flight. It is not a verdict: the payment stays
+// reserved until LND says how it ended.
+func TestADeadlineLeavesThePaymentReserved(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	inv := makeHoldInvoice(40_000_000)
+	r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "400000"}, "200m", 5*time.Second)
+	time.Sleep(time.Second)
+	if reserved, spent := r.window(); reserved != 40_400_000 || spent != 0 {
+		t.Fatalf("after the caller's deadline: reserved %d, spent %d msat, want 40400000 reserved", reserved, spent)
+	}
+	// It can be repeated up to the cap and no further.
+	for i := 0; i < 20; i++ {
+		r.sendDirect(t, map[string]any{"payment_request": makeHoldInvoice(40_000_000), "fee_limit_msat": "400000"}, "100m", 5*time.Second)
+	}
+	if reserved, spent := r.window(); reserved+spent > 500_000_000 || reserved < 480_000_000 {
+		t.Fatalf("held payments with deadlines: reserved %d, spent %d msat of a 500000000 cap", reserved, spent)
+	}
+	r.grpc.release(strings.Split(inv, "x")[2], true)
+	waitFor(t, "the settled payment is counted", 5*time.Second, func() bool {
+		_, spent := r.window()
+		return spent == 40_001_000
+	})
+}
+
+// The guard asks LND about a reservation only once it is old enough for
+// LND to have written its record of the payment. Asked sooner, LND would
+// say it knows of none, which reads as "never started", and the
+// reservation of a payment about to go out would be given back.
+func TestAYoungReservationIsNotAskedAbout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	r.grpc.mu.Lock()
+	r.grpc.recordDelay = 200 * time.Millisecond // two rounds of asking; the guard waits 300 ms
+	r.grpc.mu.Unlock()
+	inv := makeHoldInvoice(40_000_000)
+	r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "400000"}, "", time.Second)
+	time.Sleep(500 * time.Millisecond)
+	if reserved, _ := r.window(); reserved != 40_400_000 {
+		t.Fatalf("reserved %d msat for a payment in flight, want 40400000", reserved)
 	}
 }
