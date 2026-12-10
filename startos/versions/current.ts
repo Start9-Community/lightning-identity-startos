@@ -3,56 +3,46 @@ import { VersionInfo } from '@start9labs/start-sdk'
 export const current = VersionInfo.of({
   version: '0.1.5:0',
   releaseNotes: {
-    en_US: `First release on the community registry.
+    en_US: `Fixes three security issues that were reported privately. Updating is recommended if you use Nostr Wallet Connect.
 
-- Lightning Addresses and NIP-05 names: any number of name@yourdomain on your LND node, with zap receipts.
-- Nostr Wallet Connect, with permissions and a budget for each connection.
-- A wallet with its own balance for each identity.
-- Sending is off until you authorize it, then capped inside LND.
-- One or more public domains, each with its own site.
-- A built-in Nostr relay. No credentials in the process that faces the internet.
+After updating, check each identity's connections in the Admin UI and revoke again any that you had revoked but that shows as active.
 
-New since the betas: the Credentials health check says where sending stands, the Admin UI shows payment hashes, and three privately reported security issues are fixed.`,
-    es_ES: `Primera versión en el registro de la comunidad.
+- Security: a connected app could make another identity's unpaid invoice show as paid.
+- Security: a connection that was revoked, or ended by rotating the wallet key, could become active again.
+- Security: AMP payments could have escaped the 24-hour sending cap and are now refused; the service never sends them.
+- Fix: apps are told the amount received when a payer sends more than an invoice asks.`,
+    es_ES: `Corrige tres problemas de seguridad comunicados en privado. Se recomienda actualizar si usa Nostr Wallet Connect.
 
-- Lightning Addresses y nombres NIP-05: tantas direcciones nombre@sudominio como quiera en su nodo LND, con recibos de zap.
-- Nostr Wallet Connect, con permisos y presupuesto por conexión.
-- Un monedero con saldo propio por identidad.
-- Los envíos están desactivados hasta que los autorice, y después limitados dentro de LND.
-- Uno o varios dominios públicos, cada uno con su sitio.
-- Un relay de Nostr integrado. Ninguna credencial en el proceso expuesto a internet.
+Después de actualizar, revise las conexiones de cada identidad en la interfaz de administración y vuelva a revocar las que hubiera revocado y aparezcan como activas.
 
-Novedades desde las betas: la comprobación «Credenciales» indica el estado de los envíos, la interfaz de administración muestra los hashes de pago y se corrigen tres problemas de seguridad comunicados en privado.`,
-    de_DE: `Erste Veröffentlichung in der Community-Registry.
+- Seguridad: una aplicación conectada podía hacer que una factura impagada de otra identidad apareciera como pagada.
+- Seguridad: una conexión revocada, o terminada al rotar la clave del monedero, podía volver a estar activa.
+- Seguridad: los pagos AMP podían escapar al límite de envío de 24 horas y ahora se rechazan; el servicio nunca los envía.
+- Corrección: las aplicaciones reciben el importe recibido cuando un pagador envía más de lo que pide una factura.`,
+    de_DE: `Behebt drei vertraulich gemeldete Sicherheitsprobleme. Ein Update wird empfohlen, wenn Sie Nostr Wallet Connect nutzen.
 
-- Lightning Addresses und NIP-05-Namen: beliebig viele Adressen name@ihredomain auf Ihrem LND-Node, mit Zap-Belegen.
-- Nostr Wallet Connect, mit Berechtigungen und Budget je Verbindung.
-- Ein Wallet mit eigenem Guthaben je Identität.
-- Senden ist deaktiviert, bis Sie es autorisieren, und danach innerhalb von LND begrenzt.
-- Eine oder mehrere öffentliche Domains, jede mit eigener Website.
-- Ein integriertes Nostr-Relay. Keine Zugangsdaten im öffentlich erreichbaren Prozess.
+Prüfen Sie nach dem Update in der Admin-Oberfläche die Verbindungen jeder Identität und widerrufen Sie erneut jede, die Sie widerrufen hatten und die als aktiv angezeigt wird.
 
-Neu seit den Betas: Die Prüfung „Zugangsdaten“ zeigt den Stand des Sendens, die Admin-Oberfläche zeigt Zahlungs-Hashes, und drei vertraulich gemeldete Sicherheitsprobleme sind behoben.`,
-    pl_PL: `Pierwsze wydanie w rejestrze społeczności.
+- Sicherheit: Eine verbundene App konnte eine unbezahlte Rechnung einer anderen Identität als bezahlt erscheinen lassen.
+- Sicherheit: Eine widerrufene oder durch Rotieren des Wallet-Schlüssels beendete Verbindung konnte wieder aktiv werden.
+- Sicherheit: AMP-Zahlungen konnten dem 24-Stunden-Sendelimit entgehen und werden jetzt abgelehnt; der Dienst sendet sie nie.
+- Korrektur: Apps wird der erhaltene Betrag gemeldet, wenn ein Zahler mehr sendet, als eine Rechnung verlangt.`,
+    pl_PL: `Naprawia trzy poufnie zgłoszone problemy z bezpieczeństwem. Aktualizacja jest zalecana, jeśli używasz Nostr Wallet Connect.
 
-- Lightning Addresses i nazwy NIP-05: dowolna liczba adresów nazwa@twojadomena na węźle LND, z potwierdzeniami zapów.
-- Nostr Wallet Connect, z uprawnieniami i budżetem dla każdego połączenia.
-- Portfel z własnym saldem dla każdej tożsamości.
-- Wysyłanie jest wyłączone do czasu autoryzacji, a potem ograniczone wewnątrz LND.
-- Jedna lub kilka domen publicznych, każda z własną witryną.
-- Wbudowany przekaźnik Nostr. Żadnych poświadczeń w procesie wystawionym do internetu.
+Po aktualizacji sprawdź w panelu administracyjnym połączenia każdej tożsamości i ponownie unieważnij te, które były unieważnione, a są pokazywane jako aktywne.
 
-Nowości od wersji beta: kontrola „Poświadczenia” pokazuje stan wysyłania, panel administracyjny pokazuje hashe płatności, a trzy poufnie zgłoszone problemy z bezpieczeństwem zostały naprawione.`,
-    fr_FR: `Première version dans le registre communautaire.
+- Bezpieczeństwo: połączona aplikacja mogła sprawić, że nieopłacona faktura innej tożsamości była pokazywana jako opłacona.
+- Bezpieczeństwo: połączenie unieważnione lub zakończone przez rotację klucza portfela mogło znów stać się aktywne.
+- Bezpieczeństwo: płatności AMP mogły ominąć dobowy limit wysyłania i są teraz odrzucane; usługa nigdy ich nie wysyła.
+- Poprawka: aplikacje otrzymują otrzymaną kwotę, gdy płatnik wyśle więcej, niż wymaga faktura.`,
+    fr_FR: `Corrige trois problèmes de sécurité signalés en privé. La mise à jour est recommandée si vous utilisez Nostr Wallet Connect.
 
-- Lightning Addresses et noms NIP-05 : autant d'adresses nom@votredomaine que souhaité sur votre nœud LND, avec reçus de zap.
-- Nostr Wallet Connect, avec permissions et budget par connexion.
-- Un portefeuille avec son propre solde par identité.
-- Les envois sont désactivés jusqu'à votre autorisation, puis plafonnés au sein de LND.
-- Un ou plusieurs domaines publics, chacun avec son site.
-- Un relais Nostr intégré. Aucun identifiant dans le processus exposé à Internet.
+Après la mise à jour, vérifiez les connexions de chaque identité dans l'interface d'administration et révoquez à nouveau celles que vous aviez révoquées et qui apparaissent comme actives.
 
-Nouveautés depuis les bêtas : le contrôle « Identifiants » indique où en sont les envois, l'interface d'administration affiche les hashes de paiement, et trois problèmes de sécurité signalés en privé sont corrigés.`,
+- Sécurité : une application connectée pouvait faire apparaître comme payée une facture impayée d'une autre identité.
+- Sécurité : une connexion révoquée, ou terminée par la rotation de la clé du portefeuille, pouvait redevenir active.
+- Sécurité : les paiements AMP pouvaient échapper au plafond d'envoi sur 24 heures et sont désormais refusés ; le service n'en envoie jamais.
+- Correction : les applications reçoivent le montant reçu lorsqu'un payeur envoie plus que ce que demande une facture.`,
   },
   // Data is compatible back to 0.1.1:0, the multi-domain format.
   migrations: {
