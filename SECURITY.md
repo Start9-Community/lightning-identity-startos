@@ -8,7 +8,7 @@ in LND or in StartOS belongs with that project; follow its own security policy.
 
 ## Reporting a vulnerability
 
-Report privately, never in a public issue, pull request or discussion. Either of these reaches the
+Report privately, never in a public issue, pull request or discussion. Any of these reaches the
 maintainer:
 
 - GitHub: private vulnerability reporting on the maintainer's own repository,
@@ -16,6 +16,8 @@ maintainer:
 - Email: security@lundog.com
   - OpenPGP: `89BF F0EA 0FBC CC24 DBF6 1562 E893 5512 E68D AA5A`, from
     <https://mail-api.proton.me/pks/lookup?op=get&search=security@lundog.com>
+- Nostr: a direct message to `npub1lund0g20kk4jdvhe3eljfpj85tz3r4ksgxssap685reuxv3dt4gsfh76mv`.
+  A private direct message (NIP-17) is preferred; an older NIP-04 message is read too.
 
 Do not use the advisory form of the Start9-Community repository: a report filed there does not
 reach the maintainer.
