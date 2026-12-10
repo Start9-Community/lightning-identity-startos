@@ -515,6 +515,16 @@ func (s *Service) RotateZapKey(id *store.Identity) error {
 	return s.UpdateIdentity(id)
 }
 
+// RevokeConnection ends a connection for good and tells edge, so that the
+// relay stops taking the app's requests.
+func (s *Service) RevokeConnection(id string) error {
+	if _, err := s.store.RevokeConnection(id, time.Now().UTC()); err != nil {
+		return err
+	}
+	s.PublishIdentities()
+	return nil
+}
+
 // RotateNWCKey replaces an identity's wallet-service key and revokes every
 // connection, since each URI named the old key.
 func (s *Service) RotateNWCKey(id *store.Identity) error {
@@ -531,8 +541,7 @@ func (s *Service) RotateNWCKey(id *store.Identity) error {
 	now := time.Now().UTC()
 	for _, c := range conns {
 		if c.RevokedAt == nil {
-			c.RevokedAt = &now
-			if err := s.store.PutConnection(c); err != nil {
+			if _, err := s.store.RevokeConnection(c.ID, now); err != nil {
 				return err
 			}
 		}

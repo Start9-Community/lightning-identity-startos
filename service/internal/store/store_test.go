@@ -369,3 +369,50 @@ func TestClaimRequestSurvivesReopen(t *testing.T) {
 		t.Fatalf("%d records kept, want 1 (the expired one should be gone)", n)
 	}
 }
+
+// A revocation is never undone: not by a copy of the connection loaded
+// before it, and not by noting that the connection was used.
+func TestRevocationIsNeverUndone(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.PutConnection(&Connection{ID: "c", IdentityID: "i", ClientPubkey: strings.Repeat("ab", 32), Label: "app", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// What a request holds from when it began.
+	stale, err := s.GetConnection("c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Second)
+	if c, err := s.RevokeConnection("c", at); err != nil || c.RevokedAt == nil {
+		t.Fatalf("revoke: %+v, %v", c, err)
+	}
+	// Revoking again keeps the first time.
+	if c, _ := s.RevokeConnection("c", at.Add(time.Hour)); !c.RevokedAt.Equal(at) {
+		t.Errorf("a second revocation moved the time to %v", c.RevokedAt)
+	}
+	used := at.Add(time.Minute)
+	if err := s.TouchConnection("c", used); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetConnection("c"); got.RevokedAt == nil || got.LastUsedAt == nil || !got.LastUsedAt.Equal(used) || got.Label != "app" {
+		t.Fatalf("after noting its use: %+v", got)
+	}
+	// The stale copy, written whole.
+	stale.LastUsedAt = &used
+	if err := s.PutConnection(stale); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetConnection("c"); got.RevokedAt == nil || !got.RevokedAt.Equal(at) {
+		t.Fatalf("a copy from before the revocation undid it: %+v", got)
+	}
+	if stale.RevokedAt == nil {
+		t.Error("the caller's copy was not told of the revocation")
+	}
+	if err := s.TouchConnection("nope", used); !errors.Is(err, ErrNotFound) {
+		t.Errorf("noting the use of a connection that does not exist: %v", err)
+	}
+}

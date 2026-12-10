@@ -365,11 +365,18 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		PaymentRequest string `json:"payment_request"`
 		AmtMsat        string `json:"amt_msat"`
 		FeeLimitMsat   string `json:"fee_limit_msat"`
+		Amp            bool   `json:"amp"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	pr, err := decodeFakeInvoice(body.PaymentRequest)
 	if err != nil {
 		http.Error(w, `{"code":3,"message":"`+err.Error()+`"}`, 400)
+		return
+	}
+	// LND pays an AMP invoice only when the request says so, and refuses
+	// the flag on any other invoice.
+	if pr.amp != body.Amp {
+		http.Error(w, `{"code":2,"message":"invoice and request disagree about AMP"}`, 500)
 		return
 	}
 	amt := pr.msat
@@ -395,7 +402,7 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reqAmt, _ := strconv.ParseInt(body.AmtMsat, 10, 64) // the request as the caller sent it
-		spr, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: body.PaymentRequest, AmtMsat: reqAmt, FeeLimitMsat: feeLimit})
+		spr, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: body.PaymentRequest, AmtMsat: reqAmt, FeeLimitMsat: feeLimit, Amp: body.Amp})
 		fb, err = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_Request{Request: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "routerrpc.SendPaymentRequest", Serialized: spr}}})
 		if err != nil {
 			refuse(w, r, err.Error())
@@ -435,13 +442,21 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		pay.Status, pay.FailureReason = lnrpc.Payment_FAILED, lnrpc.PaymentFailureReason_FAILURE_REASON_NO_ROUTE
 	}
 	rec := &fakePayment{Hash: pr.hash, Preimage: pay.PaymentPreimage, Msat: amt, FeeMsat: 1000, Status: pay.Status.String(), Created: time.Now(), ReqID: reqID, Guarded: hasCustomCaveat(m)}
-	if pr.hold {
+	if pr.hold || pr.amp {
 		rec.Status = "IN_FLIGHT"
 	}
+	// LND keeps an AMP payment under a random set id, not under the
+	// invoice's payment hash: a lookup by that hash finds nothing.
+	key := pr.hash
+	if pr.amp {
+		id := make([]byte, 32)
+		_, _ = rand.Read(id)
+		key = hex.EncodeToString(id)
+	}
 	g.mu.Lock()
-	g.payments[pr.hash] = rec
+	g.payments[key] = rec
 	g.mu.Unlock()
-	if pr.hold {
+	if pr.hold || pr.amp {
 		// no_inflight_updates: nothing is written; the stream just stays open.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
@@ -468,7 +483,7 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(append(line, '\n'))
 }
 
-// fakeInvoice is "lnfakex<msat>x<hash32hex>[xfail|xhold]": lowercase
+// fakeInvoice is "lnfakex<msat>x<hash32hex>[xfail|xhold|xamp]": lowercase
 // alphanumerics only, like a real bolt11, with "x" (not a hex digit) as the
 // separator.
 type fakeInvoice struct {
@@ -476,6 +491,7 @@ type fakeInvoice struct {
 	hash string
 	fail bool
 	hold bool
+	amp  bool // an AMP invoice, which the recipient holds
 }
 
 func makeFakeInvoice(msat int64, fail bool) string {
@@ -502,7 +518,7 @@ func decodeFakeInvoice(s string) (*fakeInvoice, error) {
 	}
 	out := &fakeInvoice{msat: msat, hash: parts[2]}
 	if len(parts) > 3 {
-		out.fail, out.hold = parts[3] == "fail", parts[3] == "hold"
+		out.fail, out.hold, out.amp = parts[3] == "fail", parts[3] == "hold", parts[3] == "amp"
 	}
 	return out, nil
 }

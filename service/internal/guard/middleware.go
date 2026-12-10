@@ -243,6 +243,18 @@ func (g *Guard) priceSendPayment(ctx context.Context, conn *lndgrpc.Conn, reques
 	if strings.TrimSpace(sp.GetPaymentRequest()) == "" {
 		return reject("guard: only invoice payments are permitted (no keysend)")
 	}
+	// The reservation is filed under the invoice's payment hash, and that
+	// hash is what LND is asked about when a payment's outcome is unknown.
+	// So the invoice must be the only thing that names the payment. LND
+	// files an AMP payment under a set id of its own choosing: asked about
+	// the invoice's hash it would say "never started" of a payment in
+	// flight, and the reservation would be released.
+	if sp.GetAmp() {
+		return reject("guard: AMP payments are not permitted")
+	}
+	if len(sp.GetPaymentHash()) != 0 || len(sp.GetDest()) != 0 || len(sp.GetPaymentAddr()) != 0 {
+		return reject("guard: a payment is named by its invoice alone (no dest, payment_hash or payment_addr)")
+	}
 	dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	pr, err := conn.Lightning.DecodePayReq(dctx, &lnrpc.PayReqString{PayReq: sp.GetPaymentRequest()})
