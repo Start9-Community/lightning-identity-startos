@@ -3,7 +3,7 @@ import { VersionInfo } from '@start9labs/start-sdk'
 export const current = VersionInfo.of({
   version: '0.1.5:0',
   releaseNotes: {
-    en_US: `Fixes security issues that were reported privately. Updating is recommended if you use Nostr Wallet Connect.
+    en_US: `Fixes security issues reported privately by dritzps. Updating is recommended if you use Nostr Wallet Connect.
 
 After updating, check each identity's connections in the Admin UI and revoke again any that you had revoked but that shows as active.
 
@@ -12,7 +12,7 @@ After updating, check each identity's connections in the Admin UI and revoke aga
 - Security: the 24-hour sending cap could be escaped with AMP payments (now refused) or when LND restarted.
 - Fix: a payment that fails late no longer counts against the 24-hour cap.
 - Fix: apps are told the amount received when a payer overpays an invoice.`,
-    es_ES: `Corrige problemas de seguridad comunicados en privado. Se recomienda actualizar si usa Nostr Wallet Connect.
+    es_ES: `Corrige problemas de seguridad comunicados en privado por dritzps. Se recomienda actualizar si usa Nostr Wallet Connect.
 
 Después de actualizar, revise las conexiones de cada identidad en la interfaz de administración y vuelva a revocar las que hubiera revocado y aparezcan como activas.
 
@@ -21,7 +21,7 @@ Después de actualizar, revise las conexiones de cada identidad en la interfaz d
 - Seguridad: el límite de envío de 24 horas podía eludirse con pagos AMP (ahora rechazados) o al reiniciarse LND.
 - Corrección: un pago que falla tarde ya no cuenta para el límite de 24 horas.
 - Corrección: las aplicaciones reciben el importe recibido cuando un pagador paga de más.`,
-    de_DE: `Behebt vertraulich gemeldete Sicherheitsprobleme. Ein Update wird empfohlen, wenn Sie Nostr Wallet Connect nutzen.
+    de_DE: `Behebt von dritzps vertraulich gemeldete Sicherheitsprobleme. Ein Update wird empfohlen, wenn Sie Nostr Wallet Connect nutzen.
 
 Prüfen Sie nach dem Update in der Admin-Oberfläche die Verbindungen jeder Identität und widerrufen Sie erneut jede, die Sie widerrufen hatten und die als aktiv angezeigt wird.
 
@@ -30,7 +30,7 @@ Prüfen Sie nach dem Update in der Admin-Oberfläche die Verbindungen jeder Iden
 - Sicherheit: Das 24-Stunden-Sendelimit ließ sich mit AMP-Zahlungen (jetzt abgelehnt) oder bei einem Neustart von LND umgehen.
 - Korrektur: Eine spät fehlgeschlagene Zahlung zählt nicht mehr zum 24-Stunden-Limit.
 - Korrektur: Apps wird der erhaltene Betrag gemeldet, wenn ein Zahler zu viel zahlt.`,
-    pl_PL: `Naprawia poufnie zgłoszone problemy z bezpieczeństwem. Aktualizacja jest zalecana, jeśli używasz Nostr Wallet Connect.
+    pl_PL: `Naprawia problemy z bezpieczeństwem zgłoszone poufnie przez dritzps. Aktualizacja jest zalecana, jeśli używasz Nostr Wallet Connect.
 
 Po aktualizacji sprawdź w panelu administracyjnym połączenia każdej tożsamości i ponownie unieważnij te, które były unieważnione, a są pokazywane jako aktywne.
 
@@ -39,7 +39,7 @@ Po aktualizacji sprawdź w panelu administracyjnym połączenia każdej tożsamo
 - Bezpieczeństwo: dobowy limit wysyłania można było ominąć płatnościami AMP (teraz odrzucanymi) lub przy restarcie LND.
 - Poprawka: płatność, która nie powiodła się z opóźnieniem, nie wlicza się już do limitu dobowego.
 - Poprawka: aplikacje otrzymują otrzymaną kwotę, gdy płatnik zapłaci za dużo.`,
-    fr_FR: `Corrige des problèmes de sécurité signalés en privé. La mise à jour est recommandée si vous utilisez Nostr Wallet Connect.
+    fr_FR: `Corrige des problèmes de sécurité signalés en privé par dritzps. La mise à jour est recommandée si vous utilisez Nostr Wallet Connect.
 
 Après la mise à jour, vérifiez les connexions de chaque identité dans l'interface d'administration et révoquez à nouveau celles que vous aviez révoquées et qui apparaissent comme actives.
 
