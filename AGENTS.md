@@ -52,5 +52,14 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   default: `NewIdentity` takes the domain, and the Admin UI asks for it. The stored
   `primaryUrl` and `LEGACY_DOMAIN` exist only to place identities and a site from before
   this; do not give them a second use. `docs/design.md` § 16 has the rules and the reasons.
+- A record a request loaded when it began is stale by the time it ends. Never write one
+  back whole: change a stored record in one transaction that reads it first
+  (`store.TouchConnection`, `store.RevokeConnection`, `store.UpdateInvoice`). A
+  connection's revocation is never undone, and `store.PutConnection` enforces it.
+- A payment hash is public. One of this service's own invoices is settled in the ledger
+  only when the invoice submitted is the invoice issued, never one that shares its hash.
+- The guard tracks a payment by its invoice's payment hash. Any `SendPaymentV2` field that
+  could make LND file the payment under another id (`amp`, `dest`, `payment_hash`,
+  `payment_addr`) is refused; a new field of that kind needs the same.
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

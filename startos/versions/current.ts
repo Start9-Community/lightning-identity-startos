@@ -1,7 +1,7 @@
 import { VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.4:0',
+  version: '0.1.5:0',
   releaseNotes: {
     en_US: `First release on the community registry.
 
@@ -12,7 +12,7 @@ export const current = VersionInfo.of({
 - One or more public domains, each with its own site.
 - A built-in Nostr relay. No credentials in the process that faces the internet.
 
-New since the betas: the Credentials health check says where sending stands, the Admin UI shows payment hashes, and rare timing bugs are fixed.`,
+New since the betas: the Credentials health check says where sending stands, the Admin UI shows payment hashes, and three privately reported security issues are fixed.`,
     es_ES: `Primera versión en el registro de la comunidad.
 
 - Lightning Addresses y nombres NIP-05: tantas direcciones nombre@sudominio como quiera en su nodo LND, con recibos de zap.
@@ -22,7 +22,7 @@ New since the betas: the Credentials health check says where sending stands, the
 - Uno o varios dominios públicos, cada uno con su sitio.
 - Un relay de Nostr integrado. Ninguna credencial en el proceso expuesto a internet.
 
-Novedades desde las betas: la comprobación «Credenciales» indica el estado de los envíos, la interfaz de administración muestra los hashes de pago y se corrigen errores de sincronización poco frecuentes.`,
+Novedades desde las betas: la comprobación «Credenciales» indica el estado de los envíos, la interfaz de administración muestra los hashes de pago y se corrigen tres problemas de seguridad comunicados en privado.`,
     de_DE: `Erste Veröffentlichung in der Community-Registry.
 
 - Lightning Addresses und NIP-05-Namen: beliebig viele Adressen name@ihredomain auf Ihrem LND-Node, mit Zap-Belegen.
@@ -32,7 +32,7 @@ Novedades desde las betas: la comprobación «Credenciales» indica el estado de
 - Eine oder mehrere öffentliche Domains, jede mit eigener Website.
 - Ein integriertes Nostr-Relay. Keine Zugangsdaten im öffentlich erreichbaren Prozess.
 
-Neu seit den Betas: Die Prüfung „Zugangsdaten“ zeigt den Stand des Sendens, die Admin-Oberfläche zeigt Zahlungs-Hashes, und seltene Timing-Fehler sind behoben.`,
+Neu seit den Betas: Die Prüfung „Zugangsdaten“ zeigt den Stand des Sendens, die Admin-Oberfläche zeigt Zahlungs-Hashes, und drei vertraulich gemeldete Sicherheitsprobleme sind behoben.`,
     pl_PL: `Pierwsze wydanie w rejestrze społeczności.
 
 - Lightning Addresses i nazwy NIP-05: dowolna liczba adresów nazwa@twojadomena na węźle LND, z potwierdzeniami zapów.
@@ -42,7 +42,7 @@ Neu seit den Betas: Die Prüfung „Zugangsdaten“ zeigt den Stand des Sendens,
 - Jedna lub kilka domen publicznych, każda z własną witryną.
 - Wbudowany przekaźnik Nostr. Żadnych poświadczeń w procesie wystawionym do internetu.
 
-Nowości od wersji beta: kontrola „Poświadczenia” pokazuje stan wysyłania, panel administracyjny pokazuje hashe płatności, a rzadkie błędy synchronizacji zostały naprawione.`,
+Nowości od wersji beta: kontrola „Poświadczenia” pokazuje stan wysyłania, panel administracyjny pokazuje hashe płatności, a trzy poufnie zgłoszone problemy z bezpieczeństwem zostały naprawione.`,
     fr_FR: `Première version dans le registre communautaire.
 
 - Lightning Addresses et noms NIP-05 : autant d'adresses nom@votredomaine que souhaité sur votre nœud LND, avec reçus de zap.
@@ -52,7 +52,7 @@ Nowości od wersji beta: kontrola „Poświadczenia” pokazuje stan wysyłania,
 - Un ou plusieurs domaines publics, chacun avec son site.
 - Un relais Nostr intégré. Aucun identifiant dans le processus exposé à Internet.
 
-Nouveautés depuis les bêtas : le contrôle « Identifiants » indique où en sont les envois, l'interface d'administration affiche les hashes de paiement, et de rares erreurs de synchronisation sont corrigées.`,
+Nouveautés depuis les bêtas : le contrôle « Identifiants » indique où en sont les envois, l'interface d'administration affiche les hashes de paiement, et trois problèmes de sécurité signalés en privé sont corrigés.`,
   },
   // Data is compatible back to 0.1.1:0, the multi-domain format.
   migrations: {
