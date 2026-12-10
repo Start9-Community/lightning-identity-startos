@@ -61,9 +61,12 @@ type reservation struct {
 // credential is dead — LND rejects a custom caveat with no middleware — so the
 // only job here is to come back.
 func (g *Guard) runMiddleware(ctx context.Context) {
-	backoff := 2 * time.Second
+	var backoff time.Duration
 	for ctx.Err() == nil {
 		err := g.serveMiddleware(ctx)
+		g.mu.Lock()
+		registered := g.status.MiddlewareRegistered
+		g.mu.Unlock()
 		g.setMiddleware(false)
 		if ctx.Err() != nil {
 			return
@@ -76,11 +79,24 @@ func (g *Guard) runMiddleware(ctx context.Context) {
 				g.adminRejected(ctx, err)
 			}
 		}
+		backoff = retryDelay(backoff, registered)
 		sleep(ctx, backoff)
-		if backoff < time.Minute {
-			backoff *= 2
-		}
 	}
+}
+
+// retryDelay is how long to wait before registering again: two seconds, and
+// twice the last wait, up to about a minute, for each attempt in a row that
+// did not get as far as registering. A registration that worked starts the
+// count again, so that the wait after each restart of LND is the short one
+// however many restarts there have been.
+func retryDelay(last time.Duration, registered bool) time.Duration {
+	switch {
+	case registered || last <= 0:
+		return 2 * time.Second
+	case last < time.Minute:
+		return last * 2
+	}
+	return last
 }
 
 // refusedOverGRPC reports whether err is, or wraps, a gRPC status in which
@@ -403,17 +419,21 @@ func (g *Guard) settleFromResponse(ctx context.Context, conn *lndgrpc.Conn, requ
 	}
 	switch p.GetStatus() {
 	case lnrpc.Payment_SUCCEEDED:
-		g.commit(requestID, p.GetValueMsat()+p.GetFeeMsat(), p.GetPaymentHash())
+		g.commit(requestID, r, p.GetValueMsat()+p.GetFeeMsat(), p.GetPaymentHash())
 	case lnrpc.Payment_FAILED:
-		g.release(requestID, p.GetFailureReason().String())
+		g.release(requestID, r, p.GetFailureReason().String())
 	}
 }
 
-func (g *Guard) commit(requestID uint64, msat int64, hash string) {
+// commit and release settle the reservation r, which the caller found under
+// requestID. Both look again under the lock and do nothing unless r is still
+// what is filed there: between the caller's look and now it may have been
+// settled by someone else, or moved (holdLocked), and another reservation
+// may have taken its number.
+func (g *Guard) commit(requestID uint64, r *reservation, msat int64, hash string) {
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
-	r, ok := g.reservations[requestID]
-	if !ok {
+	if cur, ok := g.reservations[requestID]; !ok || cur != r {
 		return
 	}
 	delete(g.reservations, requestID)
@@ -427,10 +447,10 @@ func (g *Guard) commit(requestID uint64, msat int64, hash string) {
 	g.log.Info("guard: payment committed", "request_id", requestID, "msat", msat, "hash", hash)
 }
 
-func (g *Guard) release(requestID uint64, why string) {
+func (g *Guard) release(requestID uint64, r *reservation, why string) {
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
-	if r, ok := g.reservations[requestID]; ok {
+	if cur, ok := g.reservations[requestID]; ok && cur == r {
 		delete(g.reservations, requestID)
 		_ = g.saveStateLocked()
 		g.log.Info("guard: payment released", "request_id", requestID, "msat", r.msat, "why", why)
@@ -467,17 +487,17 @@ func (g *Guard) resolveUnsure(ctx context.Context, conn *lndgrpc.Conn, requestID
 	}
 	switch {
 	case status.Code(err) == codes.NotFound:
-		g.release(requestID, "LND never started this payment")
+		g.release(requestID, r, "LND never started this payment")
 	case err != nil:
 		g.log.Warn("guard: cannot look up an unresolved payment; it stays reserved", "request_id", requestID, "hash", hash, "err", err)
 	case p.GetCreationTimeNs() > 0 && time.Unix(0, p.GetCreationTimeNs()).Before(at.Add(-5*time.Second)):
 		// LND's record for this hash predates the request: the request was
 		// refused ("already paid", "in transition") and paid nothing.
-		g.release(requestID, "LND refused it; an earlier payment of this invoice exists")
+		g.release(requestID, r, "LND refused it; an earlier payment of this invoice exists")
 	case p.GetStatus() == lnrpc.Payment_SUCCEEDED:
-		g.commit(requestID, p.GetValueMsat()+p.GetFeeMsat(), hash)
+		g.commit(requestID, r, p.GetValueMsat()+p.GetFeeMsat(), hash)
 	case p.GetStatus() == lnrpc.Payment_FAILED:
-		g.release(requestID, p.GetFailureReason().String())
+		g.release(requestID, r, p.GetFailureReason().String())
 	default:
 		g.log.Info("guard: payment still in flight; it stays reserved", "request_id", requestID, "hash", hash, "status", p.GetStatus().String())
 	}

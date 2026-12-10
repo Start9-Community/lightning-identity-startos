@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -77,5 +78,58 @@ func TestReservationsLeaveLNDsRangeOfIDs(t *testing.T) {
 	// A second move finds nothing to do and loses nothing.
 	if moved := g.holdAllLocked(); moved != 0 || len(g.reservations) != 2 {
 		t.Fatalf("a second move: moved %d, %d reservations", moved, len(g.reservations))
+	}
+}
+
+// A reservation is settled only while it is still the one filed under the
+// number its settler found it under. A lookup on LND takes time, and by the
+// time it answers the reservation may have been moved and its number given
+// to another payment, which the answer says nothing about.
+func TestAStaleAnswerSettlesNothing(t *testing.T) {
+	dir := t.TempDir()
+	g, err := New(Config{CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(dir, "g.sock")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := &reservation{msat: 40_000, hash: "aa"}
+	g.stateMu.Lock()
+	g.reservations[7] = asked
+	// While LND is being asked about it, the middleware registers again:
+	// the reservation moves, and a new payment is given its number.
+	g.holdAllLocked()
+	other := &reservation{msat: 15_000, hash: "bb"}
+	g.reservations[7] = other
+	g.stateMu.Unlock()
+
+	g.release(7, asked, "an answer about the payment that used to be here")
+	g.commit(7, asked, 40_000, "aa")
+	g.stateMu.Lock()
+	if g.reservations[7] != other || g.reservedLocked() != 55_000 || len(g.state.Ledger) != 0 {
+		t.Fatalf("a stale answer settled something: %d reserved, %d in the ledger", g.reservedLocked(), len(g.state.Ledger))
+	}
+	g.stateMu.Unlock()
+
+	// The same calls for the reservation that is there do settle it.
+	g.release(7, other, "failed")
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	if _, still := g.reservations[7]; still || g.reservedLocked() != 40_000 {
+		t.Fatalf("the reservation under the number was not released: %d reserved", g.reservedLocked())
+	}
+}
+
+// After a registration that worked, the guard is back in two seconds
+// however many times LND has restarted; only attempts that fail in a row
+// wait longer each time.
+func TestRetryDelay(t *testing.T) {
+	d := retryDelay(0, false)
+	for i, want := range []time.Duration{2, 4, 8, 16, 32, 64, 64} {
+		if d != want*time.Second {
+			t.Fatalf("attempt %d in a row: %v, want %vs", i+1, d, want)
+		}
+		d = retryDelay(d, false)
+	}
+	if got := retryDelay(64*time.Second, true); got != 2*time.Second {
+		t.Fatalf("after a registration that worked: %v, want 2s", got)
 	}
 }
