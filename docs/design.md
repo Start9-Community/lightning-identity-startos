@@ -645,4 +645,6 @@ The report also suggested that the guard stop releasing on "not found" at all. T
 
 Because 0.1.4:0 is in use, a connection revoked there may have come back, and the fix cannot tell which: the release notes ask operators to look at each identity's connections after updating and revoke again any that should not be active. They are written to the packaging guide's rules for an update (what an operator observes and has to do, nothing about how), where the notes up to 0.1.4:0 were the feature list of a first release.
 
+On the node (2026-12-10), with 0.1.5:0 installed: a zap from Damus over Nostr Wallet Connect to a user on another node, which is an ordinary payment through the guard and its new refusals, and a zap to an identity on the same node, which is a self-payment and so passes the new comparison with a real invoice as a real app submits it. Both went through. The AMP case was not staged on a node: it needs an AMP invoice from a second LND, and the fix does not depend on the outcome.
+
 Of the rules added, removing each in turn fails a test, except three: the second check of the amount in self-pay and the narrow write at the end of a request each stand behind another rule that is tested, and that a revoked connection gets no `payment_sent` has no test.
