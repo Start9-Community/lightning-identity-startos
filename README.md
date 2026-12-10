@@ -25,6 +25,7 @@ This is a native StartOS service: this repository is both the package and the up
 
 - **Repo:** <https://github.com/Start9-Community/lightning-identity-startos>
 - **Design document:** `docs/design.md` (the trust model, the reasons for it, and what is deferred to later milestones)
+- **Security policy:** `SECURITY.md` (how to report a vulnerability privately)
 
 ---
 
