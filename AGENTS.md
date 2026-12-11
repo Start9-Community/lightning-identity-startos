@@ -71,6 +71,7 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   their number, closes idle ones, and never returns on a failed accept).
 - The caps hold while the guard is registered as LND's middleware. Nothing a caller sends
   may end the guard's stream with LND (it receives a message of any size), and when the
-  stream does end the guard registers again without waiting.
+  stream does end the guard registers again without waiting (`retryDelay`; a short wait
+  only after a registration that ended within seconds, or an attempt that failed).
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

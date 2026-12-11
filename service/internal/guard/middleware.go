@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -98,6 +99,10 @@ func (g *Guard) runMiddleware(ctx context.Context) {
 		g.mu.Lock()
 		registered := g.status.MiddlewareRegistered
 		g.mu.Unlock()
+		var lasted time.Duration
+		if registered {
+			lasted = time.Since(time.Unix(0, g.registeredAt.Load()))
+		}
 		g.setMiddleware(false)
 		if ctx.Err() != nil {
 			return
@@ -110,21 +115,43 @@ func (g *Guard) runMiddleware(ctx context.Context) {
 				g.adminRejected(ctx, err)
 			}
 		}
-		backoff = retryDelay(backoff, registered)
+		backoff = retryDelay(backoff, registered, lasted)
 		sleep(ctx, backoff)
 	}
 }
 
-// retryDelay is how long to wait before registering again. After a
-// registration that worked, not at all: the time without a middleware is
-// kept as short as it can be, however many times one has ended. After an
-// attempt that did not get as far as registering, two seconds, and twice the
-// last wait, up to about a minute, for each such attempt in a row.
-func retryDelay(last time.Duration, registered bool) time.Duration {
+// A registration that lasted this long is taken to have been a working one.
+const settledAfter = 5 * time.Second
+
+// The waits after a registration that ended before settledAfter: 100 ms, and
+// twice the last, up to 1.6 s.
+const (
+	briefWait    = 100 * time.Millisecond
+	briefWaitMax = 1600 * time.Millisecond
+)
+
+// retryDelay is how long to wait before registering again.
+//
+// After a registration that had lasted, not at all: the time without a
+// middleware is kept as short as it can be, however many times one has
+// ended. After one that ended almost as soon as it began, a tenth of a
+// second, and twice the last wait, up to 1.6 s, for each such one in a row:
+// an LND that takes a registration and drops it at once, over and over, is
+// not answered with a loop as fast as the guard can dial. After an attempt
+// that did not get as far as registering, two seconds, and twice the last
+// wait, up to about a minute, for each such attempt in a row. (The two
+// ranges do not meet, so the last wait says which run it belongs to.)
+func retryDelay(last time.Duration, registered bool, lasted time.Duration) time.Duration {
 	switch {
-	case registered:
+	case registered && lasted >= settledAfter:
 		return 0
-	case last <= 0:
+	case registered && last >= briefWait && last < briefWaitMax:
+		return last * 2
+	case registered && last == briefWaitMax:
+		return last
+	case registered:
+		return briefWait
+	case last < 2*time.Second:
 		return 2 * time.Second
 	case last < time.Minute:
 		return last * 2
@@ -185,6 +212,7 @@ func (g *Guard) serveMiddleware(ctx context.Context) error {
 	g.stateMu.Lock()
 	moved := g.holdAllLocked()
 	g.stateMu.Unlock()
+	g.registeredAt.Store(time.Now().UnixNano())
 	g.setMiddleware(true)
 	g.log.Info("guard: middleware registered", "name", MiddlewareName, "reservations_carried_over", moved)
 	// Reservations are looked up on LND now and every minute, on their own
@@ -230,7 +258,14 @@ func (g *Guard) serveMiddleware(ctx context.Context) error {
 			return err
 		}
 		if len(req.GetRequest().GetSerialized())+len(req.GetResponse().GetSerialized()) >= largeMessage {
+			// Receiving a message takes about three times its size for a
+			// moment (640 MiB resident for one of 200 MiB, measured). Two
+			// collections give all of it back: the buffers the gRPC library
+			// read it into are pooled, and a pool outlives one collection.
+			// Without the first, the next large message would start from
+			// 430 MiB, not 20.
 			req = nil
+			runtime.GC()
 			debug.FreeOSMemory()
 		}
 	}

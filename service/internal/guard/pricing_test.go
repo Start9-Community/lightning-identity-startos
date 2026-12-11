@@ -159,19 +159,38 @@ func TestAStaleAnswerSettlesNothing(t *testing.T) {
 // however many times LND has restarted; only attempts that fail in a row
 // wait longer each time.
 func TestRetryDelay(t *testing.T) {
-	d := retryDelay(0, false)
+	d := retryDelay(0, false, 0)
 	for i, want := range []time.Duration{2, 4, 8, 16, 32, 64, 64} {
 		if d != want*time.Second {
-			t.Fatalf("attempt %d in a row: %v, want %vs", i+1, d, want)
+			t.Fatalf("attempt %d in a row: %v, want %v", i+1, d, want*time.Second)
 		}
-		d = retryDelay(d, false)
+		d = retryDelay(d, false, 0)
 	}
-	// The time without a middleware is as short as the guard can make it.
-	if got := retryDelay(64*time.Second, true); got != 0 {
-		t.Fatalf("after a registration that worked: %v, want no wait", got)
+	// After a registration that had lasted, the time without a middleware
+	// is as short as the guard can make it.
+	if got := retryDelay(64*time.Second, true, settledAfter); got != 0 {
+		t.Fatalf("after a registration that lasted: %v, want no wait", got)
 	}
-	if got := retryDelay(0, false); got != 2*time.Second {
+	if got := retryDelay(0, false, 0); got != 2*time.Second {
 		t.Fatalf("after that, a first attempt that fails: %v, want 2s", got)
+	}
+	// One that ended as soon as it began is not answered with a loop.
+	d = retryDelay(0, true, time.Millisecond)
+	for i, want := range []time.Duration{100, 200, 400, 800, 1600, 1600} {
+		if d != want*time.Millisecond {
+			t.Fatalf("registration %d in a row that did not last: %v, want %v", i+1, d, want*time.Millisecond)
+		}
+		d = retryDelay(d, true, settledAfter-time.Millisecond)
+	}
+	// Each run starts from its own beginning, whatever came before.
+	if got := retryDelay(32*time.Second, true, time.Millisecond); got != 100*time.Millisecond {
+		t.Fatalf("a short registration after failed attempts: %v, want 100ms", got)
+	}
+	if got := retryDelay(1600*time.Millisecond, false, 0); got != 2*time.Second {
+		t.Fatalf("a failed attempt after short registrations: %v, want 2s", got)
+	}
+	if got := retryDelay(1600*time.Millisecond, true, time.Minute); got != 0 {
+		t.Fatalf("a registration that lasted, after short ones: %v, want no wait", got)
 	}
 }
 

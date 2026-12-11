@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
@@ -159,6 +160,8 @@ type Guard struct {
 	mu     sync.Mutex
 	status Status
 	kick   chan struct{}
+	// registeredAt is when the middleware last registered (Unix ns).
+	registeredAt atomic.Int64
 
 	stateMu      sync.Mutex
 	state        State
