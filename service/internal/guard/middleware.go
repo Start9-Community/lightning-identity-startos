@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
@@ -54,6 +56,27 @@ type reservation struct {
 	// restored after a restart: only LND's own record can say what became
 	// of the payment.
 	unsure bool
+	// held marks one that is unsure for no reason of its own: it was
+	// restored, or carried over a new registration (holdLocked). Nothing
+	// has been heard about its payment, which may not have reached LND's
+	// records yet; see resolveUnsure.
+	held bool
+}
+
+// maxSendRequest is the largest SendPaymentV2 request the guard prices. An
+// invoice is at most a few kilobytes, and nothing else core sends has any
+// size to speak of.
+const maxSendRequest = 16 << 10
+
+// sendFields are the fields of a SendPaymentV2 request that core sends, and
+// the only ones the guard lets through. Between the guard's accepting a
+// request and LND's writing its record of the payment, LND works through
+// the rest of the request, and a field the guard does not read is one whose
+// cost in time its caller chooses: a long enough list of route hints holds
+// the record back for seconds, during which LND, asked about the payment,
+// knows of none.
+var sendFields = map[protoreflect.Name]bool{
+	"payment_request": true, "amt_msat": true, "fee_limit_msat": true, "timeout_seconds": true, "no_inflight_updates": true,
 }
 
 // runMiddleware keeps a middleware registered with LND for as long as ctx
@@ -255,6 +278,9 @@ func (g *Guard) priceSendPayment(ctx context.Context, conn *lndgrpc.Conn, reques
 	if msg.GetTypeName() != "routerrpc.SendPaymentRequest" {
 		return reject("guard: unexpected message type " + msg.GetTypeName())
 	}
+	if len(msg.GetSerialized()) > maxSendRequest {
+		return reject(fmt.Sprintf("guard: payment request of %d bytes is larger than any this service sends", len(msg.GetSerialized())))
+	}
 	var sp routerrpc.SendPaymentRequest
 	if err := proto.Unmarshal(msg.GetSerialized(), &sp); err != nil {
 		return reject("guard: cannot decode payment request")
@@ -273,6 +299,22 @@ func (g *Guard) priceSendPayment(ctx context.Context, conn *lndgrpc.Conn, reques
 	}
 	if len(sp.GetPaymentHash()) != 0 || len(sp.GetDest()) != 0 || len(sp.GetPaymentAddr()) != 0 {
 		return reject("guard: a payment is named by its invoice alone (no dest, payment_hash or payment_addr)")
+	}
+	// And nothing else that core does not send (sendFields), known to this
+	// build of the guard or not.
+	var extra []string
+	sp.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if !sendFields[fd.Name()] {
+			extra = append(extra, string(fd.Name()))
+		}
+		return true
+	})
+	if len(sp.ProtoReflect().GetUnknown()) != 0 {
+		extra = append(extra, "fields this guard does not know")
+	}
+	if len(extra) != 0 {
+		sort.Strings(extra)
+		return reject("guard: the payment request sets " + strings.Join(extra, ", ") + ", which this service never sends")
 	}
 	dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
@@ -394,7 +436,7 @@ func (g *Guard) settleFromResponse(ctx context.Context, conn *lndgrpc.Conn, requ
 		}
 		g.stateMu.Unlock()
 		if ok {
-			g.resolveUnsure(ctx, conn, requestID)
+			g.resolveUnsure(ctx, conn, requestID, r)
 		}
 		return
 	}
@@ -462,14 +504,21 @@ func (g *Guard) release(requestID uint64, r *reservation, why string) {
 // failed releases it, succeeded commits what was paid. In flight, or no
 // answer, leaves it reserved — and a reservation left alone ages into the
 // ledger as spent (expireReservationsLocked), never as free.
-func (g *Guard) resolveUnsure(ctx context.Context, conn *lndgrpc.Conn, requestID uint64) {
+//
+// For a held reservation younger than LookupAfter only "succeeded" is such
+// an answer yet. A held reservation is asked about the moment the middleware
+// registers, which a caller can bring about, and its payment may still be on
+// its way into LND's records: until it is there LND says it knows of none,
+// or shows the failed earlier attempt that this one is a retry of. Each of
+// those would release a payment about to go out, so each waits for the next
+// pass. After an error on the payment's own stream there is no such doubt:
+// LND reports the error once its handler has returned, record written or
+// not.
+func (g *Guard) resolveUnsure(ctx context.Context, conn *lndgrpc.Conn, requestID uint64, r *reservation) {
 	g.stateMu.Lock()
-	r, ok := g.reservations[requestID]
-	var hash string
-	var at time.Time
-	if ok {
-		hash, at = r.hash, r.at
-	}
+	ok := g.reservations[requestID] == r
+	hash, at := r.hash, r.at
+	early := r.held && time.Since(r.at) < g.cfg.LookupAfter
 	g.stateMu.Unlock()
 	if !ok || conn == nil {
 		return
@@ -485,17 +534,21 @@ func (g *Guard) resolveUnsure(ctx context.Context, conn *lndgrpc.Conn, requestID
 	if err == nil {
 		p, err = stream.Recv()
 	}
+	notFound := status.Code(err) == codes.NotFound
+	// LND's record for this hash predates the request: the request was
+	// refused ("already paid", "in transition") and paid nothing.
+	older := err == nil && p.GetCreationTimeNs() > 0 && time.Unix(0, p.GetCreationTimeNs()).Before(at.Add(-5*time.Second))
 	switch {
-	case status.Code(err) == codes.NotFound:
-		g.release(requestID, r, "LND never started this payment")
-	case err != nil:
+	case err != nil && !notFound:
 		g.log.Warn("guard: cannot look up an unresolved payment; it stays reserved", "request_id", requestID, "hash", hash, "err", err)
-	case p.GetCreationTimeNs() > 0 && time.Unix(0, p.GetCreationTimeNs()).Before(at.Add(-5*time.Second)):
-		// LND's record for this hash predates the request: the request was
-		// refused ("already paid", "in transition") and paid nothing.
-		g.release(requestID, r, "LND refused it; an earlier payment of this invoice exists")
-	case p.GetStatus() == lnrpc.Payment_SUCCEEDED:
+	case err == nil && !older && p.GetStatus() == lnrpc.Payment_SUCCEEDED:
 		g.commit(requestID, r, p.GetValueMsat()+p.GetFeeMsat(), hash)
+	case early:
+		g.log.Info("guard: too soon to take LND's word on a payment carried over; it stays reserved", "request_id", requestID, "hash", hash)
+	case notFound:
+		g.release(requestID, r, "LND never started this payment")
+	case older:
+		g.release(requestID, r, "LND refused it; an earlier payment of this invoice exists")
 	case p.GetStatus() == lnrpc.Payment_FAILED:
 		g.release(requestID, r, p.GetFailureReason().String())
 	default:
@@ -517,14 +570,14 @@ func (g *Guard) resolveUnsure(ctx context.Context, conn *lndgrpc.Conn, requestID
 func (g *Guard) resolveOutstanding(ctx context.Context, conn *lndgrpc.Conn) {
 	now := time.Now()
 	g.stateMu.Lock()
-	var ids []uint64
+	ask := map[uint64]*reservation{}
 	for id, r := range g.reservations {
 		if r.unsure || now.Sub(r.at) > g.cfg.LookupAfter {
-			ids = append(ids, id)
+			ask[id] = r
 		}
 	}
 	g.stateMu.Unlock()
-	for _, id := range ids {
-		g.resolveUnsure(ctx, conn, id)
+	for id, r := range ask {
+		g.resolveUnsure(ctx, conn, id, r)
 	}
 }

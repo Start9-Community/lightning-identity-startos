@@ -58,10 +58,13 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   connection's revocation is never undone, and `store.PutConnection` enforces it.
 - A payment hash is public. One of this service's own invoices is settled in the ledger
   only when the invoice submitted is the invoice issued, never one that shares its hash.
-- The guard tracks a payment by its invoice's payment hash. Any `SendPaymentV2` field that
-  could make LND file the payment under another id (`amp`, `dest`, `payment_hash`,
-  `payment_addr`) is refused; a new field of that kind needs the same. A reservation is
-  settled only by its own `SendPaymentV2` stream naming its payment hash, or by asking LND
-  about that hash; never by a request id alone, which LND reuses after a restart.
+- The guard tracks a payment by its invoice's payment hash, and lets through only the
+  `SendPaymentV2` fields core sends (`sendFields` in `guard/middleware.go`). A field core
+  starts to send is added there only after checking that it cannot make LND file the
+  payment under another id, or take time of the caller's choosing before LND writes its
+  record. A reservation is settled only by its own `SendPaymentV2` stream naming its
+  payment hash, or by asking LND about that hash; never by a request id alone, which LND
+  reuses after a restart. LND asked about a payment it has not yet written down says "not
+  found": the guard does not act on that for a reservation it has only just carried over.
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

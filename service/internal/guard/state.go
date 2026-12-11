@@ -101,7 +101,7 @@ const heldIDBase = uint64(1) << 62
 // unsure. From then on nothing LND sends can resolve it, or replace it, by
 // request id: only LND's record of the payment decides what becomes of it.
 func (g *Guard) holdLocked(r *reservation) {
-	r.unsure = true
+	r.unsure, r.held = true, true
 	g.reservations[heldIDBase+g.held] = r
 	g.held++
 }

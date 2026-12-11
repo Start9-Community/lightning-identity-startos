@@ -281,7 +281,8 @@ func (r *sendingRig) sendDirect(t *testing.T, body map[string]any, grpcTimeout s
 	t.Helper()
 	mac, err := os.ReadFile(filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err) // not Fatal: some tests send from a second goroutine
+		return ""
 	}
 	ca, _ := os.ReadFile(r.lnd.caFile)
 	pool := x509.NewCertPool()
@@ -432,5 +433,109 @@ func TestAYoungReservationIsNotAskedAbout(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if reserved, _ := r.window(); reserved != 40_400_000 {
 		t.Fatalf("reserved %d msat for a payment in flight, want 40400000", reserved)
+	}
+}
+
+// A caller can end the guard's registration with LND, and the guard asks
+// about every reservation the moment it is back. A payment LND has accepted but not yet
+// written down must not be released on LND's "I know of none": the payment
+// goes out a moment later, and would never be counted.
+func TestACarriedOverReservationWaitsForLNDsRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	// A reservation is trusted to be in LND's records once it is ten
+	// seconds old; here LND takes three and a half to write this one down,
+	// and the guard is back, asking, after two.
+	r := newSendingRigWith(t, 60_000_000, 500_000_000, func(c *guard.Config) { c.LookupAfter = 10 * time.Second })
+	r.grpc.mu.Lock()
+	r.grpc.recordDelay = 3500 * time.Millisecond
+	r.grpc.mu.Unlock()
+	inv := makeHoldInvoice(40_000_000)
+	hash := strings.Split(inv, "x")[2]
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "400000"}, "", 8*time.Second)
+	}()
+	defer func() { <-sent }()
+	waitFor(t, "the guard reserves the payment", 3*time.Second, func() bool {
+		reserved, _ := r.window()
+		return reserved == 40_400_000
+	})
+	recorded := func() bool {
+		r.grpc.mu.Lock()
+		defer r.grpc.mu.Unlock()
+		return r.grpc.payments[hash] != nil
+	}
+
+	r.grpc.dropMiddleware()
+	waitFor(t, "middleware gone", 5*time.Second, func() bool { return r.grpc.registered() == "" })
+	waitFor(t, "middleware registered again", 15*time.Second, func() bool { return r.grpc.registered() == guard.MiddlewareName })
+	time.Sleep(500 * time.Millisecond) // the guard has asked, several times
+	if recorded() {
+		t.Fatal("the test is out of step: LND has already recorded the payment")
+	}
+	if reserved, _ := r.window(); reserved != 40_400_000 {
+		t.Fatalf("LND had not yet recorded the payment, and the guard let its reservation go: %d msat reserved", reserved)
+	}
+	waitFor(t, "LND records the payment", 5*time.Second, recorded)
+	time.Sleep(500 * time.Millisecond)
+	if reserved, spent := r.window(); reserved != 40_400_000 || spent != 0 {
+		t.Fatalf("with the payment in flight: reserved %d, spent %d msat", reserved, spent)
+	}
+	// That it succeeded is believed at any age.
+	r.grpc.release(hash, true)
+	waitFor(t, "the settled payment is counted", 5*time.Second, func() bool {
+		reserved, spent := r.window()
+		return reserved == 0 && spent == 40_001_000
+	})
+}
+
+// Between the guard's accepting a payment and LND's writing its record,
+// LND works through the rest of the request. The guard lets through only
+// the fields core sends, so that nothing its caller chooses can stretch
+// that interval.
+func TestGuardLetsThroughOnlyWhatCoreSends(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	hop := map[string]any{"node_id": strings.Repeat("02", 33), "chan_id": "1"}
+	manyHops := make([]any, 600)
+	for i := range manyHops {
+		manyHops[i] = hop
+	}
+	for name, c := range map[string]struct {
+		extra map[string]any
+		want  string
+	}{
+		"route hints":      {map[string]any{"route_hints": []any{map[string]any{"hop_hints": []any{hop}}}}, "route_hints"},
+		"max_parts":        {map[string]any{"max_parts": 16}, "max_parts"},
+		"amount in sats":   {map[string]any{"amt": "40000"}, "amt"},
+		"fee limit, sats":  {map[string]any{"fee_limit_sat": "400"}, "fee_limit_sat"},
+		"a custom record":  {map[string]any{"dest_custom_records": map[string]any{"65537": "AA=="}}, "dest_custom_records"},
+		"a large request":  {map[string]any{"route_hints": []any{map[string]any{"hop_hints": manyHops}}}, "larger than any"},
+		"self-payment":     {map[string]any{"allow_self_payment": true}, "allow_self_payment"},
+		"an outgoing chan": {map[string]any{"outgoing_chan_ids": []any{"7"}}, "outgoing_chan_ids"},
+	} {
+		body := map[string]any{"payment_request": makeFakeInvoice(40_000_000, false), "fee_limit_msat": "400000"}
+		for k, v := range c.extra {
+			body[k] = v
+		}
+		if reply := r.sendDirect(t, body, "", 3*time.Second); !strings.Contains(reply, "guard:") || !strings.Contains(reply, c.want) {
+			t.Errorf("%s: %q, want a refusal by the guard naming %q", name, reply, c.want)
+		}
+	}
+	if reserved, spent := r.window(); reserved != 0 || spent != 0 {
+		t.Errorf("refused requests left reserved %d, spent %d msat", reserved, spent)
+	}
+	// What core sends, and nothing else, goes through.
+	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(40_000_000, false), "fee_limit_msat": "400000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
+		t.Fatalf("a request with only the fields core sends: %q", reply)
+	}
+	// The amount, too, which core sends with an invoice that names none.
+	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(0, false), "amt_msat": "20000000", "fee_limit_msat": "200000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
+		t.Fatalf("an amountless invoice with its amount: %q", reply)
 	}
 }

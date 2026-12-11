@@ -35,6 +35,12 @@ type sendingRig struct {
 }
 
 func newSendingRig(t *testing.T, maxPayMsat, max24hMsat int64) *sendingRig {
+	return newSendingRigWith(t, maxPayMsat, max24hMsat, nil)
+}
+
+// newSendingRigWith is newSendingRig with the guard's configuration changed
+// by adjust before the guard is made.
+func newSendingRigWith(t *testing.T, maxPayMsat, max24hMsat int64, adjust func(*guard.Config)) *sendingRig {
 	t.Helper()
 	guard.AuthPoll = 200 * time.Millisecond
 	dir := t.TempDir()
@@ -48,14 +54,18 @@ func newSendingRig(t *testing.T, maxPayMsat, max24hMsat int64) *sendingRig {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	credDir, guardDir := filepath.Join(dir, "credentials"), filepath.Join(dir, "guard")
 	_, cidr, _ := net.ParseCIDR("127.0.0.0/8")
-	g, err := guard.New(guard.Config{
+	gcfg := guard.Config{
 		LNDRestURL: lndFake.srv.URL, LNDGRPCAddress: grpcFake.addr, LNDCAFile: lndFake.caFile, AdminMacaroon: lndFake.adminMacaroonFile(t, dir),
 		CredentialsDir: credDir, StateDir: guardDir, SocketPath: filepath.Join(sockDir, "g.sock"),
 		AllowedUIDs: []uint32{me}, IPRange: cidr, Log: logger,
 		// Fast enough to watch: the guard asks LND about a reservation
 		// once it is 300 ms old, ten times a second.
 		LookupEvery: 100 * time.Millisecond, LookupAfter: 300 * time.Millisecond,
-	})
+	}
+	if adjust != nil {
+		adjust(&gcfg)
+	}
+	g, err := guard.New(gcfg)
 	if err != nil {
 		t.Fatal(err)
 	}

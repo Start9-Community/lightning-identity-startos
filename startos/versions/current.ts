@@ -37,7 +37,7 @@ Po aktualizacji sprawdź w panelu administracyjnym połączenia każdej tożsamo
 - Bezpieczeństwo: połączona aplikacja mogła sprawić, że nieopłacona faktura innej tożsamości była pokazywana jako opłacona.
 - Bezpieczeństwo: połączenie unieważnione lub zakończone przez rotację klucza portfela mogło znów stać się aktywne.
 - Bezpieczeństwo: dobowy limit wysyłania można było ominąć płatnościami AMP (teraz odrzucanymi) lub przy restarcie LND.
-- Poprawka: powolna płatność, która nie powiedzie się w ciągu 15 minut, nie wlicza się już do limitu dobowego.
+- Poprawka: powolna płatność, która zakończy się niepowodzeniem w ciągu 15 minut, nie wlicza się już do limitu dobowego.
 - Poprawka: aplikacje otrzymują otrzymaną kwotę, gdy płatnik zapłaci za dużo.`,
     fr_FR: `Corrige des problèmes de sécurité signalés en privé par dritzps. La mise à jour est recommandée si vous utilisez Nostr Wallet Connect.
 

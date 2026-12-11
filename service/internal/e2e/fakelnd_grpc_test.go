@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	mac "gopkg.in/macaroon.v2"
 
@@ -390,29 +392,25 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body struct {
-		PaymentRequest string `json:"payment_request"`
-		AmtMsat        string `json:"amt_msat"`
-		FeeLimitMsat   string `json:"fee_limit_msat"`
-		Amp            bool   `json:"amp"`
+	// The request as the REST gateway reads it: JSON into the same message
+	// the gRPC call takes, every field the caller set. The middleware is
+	// shown exactly that, so the guard's list of the fields it lets through
+	// is tried against what core really sends.
+	rawBody, _ := io.ReadAll(r.Body)
+	var body routerrpc.SendPaymentRequest
+	if err := protojson.Unmarshal(rawBody, &body); err != nil {
+		http.Error(w, `{"code":3,"message":"cannot read the request"}`, 400)
+		return
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	pr, err := decodeFakeInvoice(body.PaymentRequest)
+	pr, err := decodeFakeInvoice(body.GetPaymentRequest())
 	if err != nil {
 		http.Error(w, `{"code":3,"message":"`+err.Error()+`"}`, 400)
 		return
 	}
-	// LND pays an AMP invoice only when the request says so. On any other
-	// invoice it ignores the flag.
-	if pr.amp && !body.Amp {
-		http.Error(w, `{"code":2,"message":"invoice is an AMP invoice, but the request does not set amp"}`, 500)
-		return
-	}
 	amt := pr.msat
 	if amt == 0 {
-		amt, _ = strconv.ParseInt(body.AmtMsat, 10, 64)
+		amt = body.GetAmtMsat()
 	}
-	feeLimit, _ := strconv.ParseInt(body.FeeLimitMsat, 10, 64)
 
 	g.mu.Lock()
 	g.nextReq++
@@ -430,8 +428,7 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 			refuse(w, r, fb.GetError())
 			return
 		}
-		reqAmt, _ := strconv.ParseInt(body.AmtMsat, 10, 64) // the request as the caller sent it
-		spr, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: body.PaymentRequest, AmtMsat: reqAmt, FeeLimitMsat: feeLimit, Amp: body.Amp})
+		spr, _ := proto.Marshal(&body)
 		fb, err = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_Request{Request: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "routerrpc.SendPaymentRequest", Serialized: spr}}})
 		if err != nil {
 			refuse(w, r, err.Error())
@@ -443,6 +440,13 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// LND pays an AMP invoice only when the request says so; on any other
+	// invoice it ignores the flag. It finds out after the middleware has
+	// seen the request.
+	if pr.amp && !body.GetAmp() {
+		http.Error(w, `{"code":2,"message":"invoice is an AMP invoice, but the request does not set amp"}`, 500)
+		return
+	}
 	g.mu.Lock()
 	delay := g.recordDelay
 	g.mu.Unlock()

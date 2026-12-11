@@ -36,6 +36,13 @@ func TestPaymentIsNamedByItsInvoiceAlone(t *testing.T) {
 		"dest":         {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", Dest: make([]byte, 33)}, "invoice alone"},
 		"payment_addr": {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", PaymentAddr: hash}, "invoice alone"},
 		"no invoice":   {&routerrpc.SendPaymentRequest{Dest: make([]byte, 33), PaymentHash: hash, AmtMsat: 1000}, "no keysend"},
+		// Nothing but what core sends, whatever it is.
+		"route_hints":   {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", RouteHints: []*lnrpc.RouteHint{{HopHints: []*lnrpc.HopHint{{NodeId: "02", ChanId: 1}}}}}, "route_hints"},
+		"max_parts":     {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", MaxParts: 16}, "max_parts"},
+		"amt":           {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", Amt: 5}, "amt"},
+		"fee_limit_sat": {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", FeeLimitSat: 5}, "fee_limit_sat"},
+		"cltv_limit":    {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1", CltvLimit: 40}, "cltv_limit"},
+		"too large":     {&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1" + strings.Repeat("q", maxSendRequest)}, "larger than any"},
 	} {
 		raw, _ := proto.Marshal(c.req)
 		// No connection to LND is given: a request refused for its shape
@@ -45,10 +52,36 @@ func TestPaymentIsNamedByItsInvoiceAlone(t *testing.T) {
 			t.Errorf("%s: %q, want a refusal naming %q", name, fb.GetError(), c.want)
 		}
 	}
+	// A field this build of the guard has never heard of (number 999).
+	raw, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: "lnbc1"})
+	raw = append(raw, 0xb8, 0x3e, 0x01)
+	if fb := g.priceSendPayment(context.Background(), nil, 2, &lnrpc.RPCMessage{TypeName: "routerrpc.SendPaymentRequest", Serialized: raw}); !strings.Contains(fb.GetError(), "does not know") {
+		t.Errorf("an unknown field: %q", fb.GetError())
+	}
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
 	if n := len(g.reservations); n != 0 {
 		t.Errorf("%d reservation(s) made for refused requests", n)
+	}
+}
+
+// What LND says of a reservation that was carried over is believed at once
+// only if it is "succeeded". Everything else it might say of a payment not
+// yet in its records waits until the reservation is old enough.
+func TestACarriedOverReservationIsMarked(t *testing.T) {
+	dir := t.TempDir()
+	g, err := New(Config{CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(dir, "g.sock")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	own := &reservation{msat: 1, hash: "aa", unsure: true} // an error on its own stream
+	g.reservations[1] = own
+	moved := &reservation{msat: 2, hash: "bb"}
+	g.holdLocked(moved)
+	if own.held || !moved.held || !moved.unsure {
+		t.Fatalf("held: own=%v moved=%v; unsure: moved=%v", own.held, moved.held, moved.unsure)
 	}
 }
 
