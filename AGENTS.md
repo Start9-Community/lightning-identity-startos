@@ -66,5 +66,11 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   payment hash, or by asking LND about that hash; never by a request id alone, which LND
   reuses after a restart. LND asked about a payment it has not yet written down says "not
   found": the guard does not act on that for a reservation it has only just carried over.
+- A peer allowed on a socket is not trusted: it may be the process the socket contains.
+  Nothing it does with connections may stop the server's process (`ipc.Server` bounds
+  their number, closes idle ones, and never returns on a failed accept).
+- The caps hold while the guard is registered as LND's middleware. Nothing a caller sends
+  may end the guard's stream with LND (it receives a message of any size), and when the
+  stream does end the guard registers again without waiting.
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

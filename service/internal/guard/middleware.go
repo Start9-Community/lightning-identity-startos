@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -63,6 +66,11 @@ type reservation struct {
 	held bool
 }
 
+// largeMessage is the size from which the guard gives a message's memory
+// back to the system as soon as it has answered it. LND sends a request to
+// the middleware whole, and takes requests of up to 200 MiB.
+const largeMessage = 1 << 20
+
 // maxSendRequest is the largest SendPaymentV2 request the guard prices. An
 // invoice is at most a few kilobytes, and nothing else core sends has any
 // size to speak of.
@@ -80,9 +88,9 @@ var sendFields = map[protoreflect.Name]bool{
 }
 
 // runMiddleware keeps a middleware registered with LND for as long as ctx
-// lives, reconnecting after every failure. While it is down the spend
-// credential is dead — LND rejects a custom caveat with no middleware — so the
-// only job here is to come back.
+// lives, reconnecting after every failure. While it is down LND refuses a
+// new request made with the spend credential (it rejects a custom caveat with
+// no middleware), and the job here is to come back, without delay.
 func (g *Guard) runMiddleware(ctx context.Context) {
 	var backoff time.Duration
 	for ctx.Err() == nil {
@@ -107,14 +115,16 @@ func (g *Guard) runMiddleware(ctx context.Context) {
 	}
 }
 
-// retryDelay is how long to wait before registering again: two seconds, and
-// twice the last wait, up to about a minute, for each attempt in a row that
-// did not get as far as registering. A registration that worked starts the
-// count again, so that the wait after each restart of LND is the short one
-// however many restarts there have been.
+// retryDelay is how long to wait before registering again. After a
+// registration that worked, not at all: the time without a middleware is
+// kept as short as it can be, however many times one has ended. After an
+// attempt that did not get as far as registering, two seconds, and twice the
+// last wait, up to about a minute, for each such attempt in a row.
 func retryDelay(last time.Duration, registered bool) time.Duration {
 	switch {
-	case registered || last <= 0:
+	case registered:
+		return 0
+	case last <= 0:
 		return 2 * time.Second
 	case last < time.Minute:
 		return last * 2
@@ -144,7 +154,12 @@ func (g *Guard) serveMiddleware(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	stream, err := conn.Lightning.RegisterRPCMiddleware(ctx)
+	// The guard takes a message of any size LND can send it. LND passes a
+	// request on whole, whatever its size, and a message the guard could
+	// not receive would end the stream, and with it the registration, at
+	// the caller's will. Received, an oversized request is refused like any
+	// other the rules do not allow.
+	stream, err := conn.Lightning.RegisterRPCMiddleware(ctx, grpc.MaxCallRecvMsgSize(math.MaxInt32))
 	if err != nil {
 		return err
 	}
@@ -173,8 +188,13 @@ func (g *Guard) serveMiddleware(ctx context.Context) error {
 	g.setMiddleware(true)
 	g.log.Info("guard: middleware registered", "name", MiddlewareName, "reservations_carried_over", moved)
 	// Reservations are looked up on LND now and every minute, on their own
-	// goroutine: the stream loop below must never wait on anything but
-	// LND's next message.
+	// goroutine, so that the stream loop below is never held for a pass
+	// over all of them. The loop does wait on LND in two places, for at
+	// most 1.5 s each: to decode the invoice of a payment it prices, and
+	// for one lookup after an error on a payment's stream. That is inside
+	// the two seconds LND gives a middleware to answer a message
+	// (rpcmiddleware.intercepttimeout); past them LND refuses the one
+	// request that was waiting, and the registration stands.
 	rctx, stopResolver := context.WithCancel(ctx)
 	defer stopResolver()
 	go func() {
@@ -208,6 +228,10 @@ func (g *Guard) serveMiddleware(ctx context.Context) error {
 		}
 		if err := stream.Send(res); err != nil {
 			return err
+		}
+		if len(req.GetRequest().GetSerialized())+len(req.GetResponse().GetSerialized()) >= largeMessage {
+			req = nil
+			debug.FreeOSMemory()
 		}
 	}
 }
@@ -456,6 +480,8 @@ func (g *Guard) settleFromResponse(ctx context.Context, conn *lndgrpc.Conn, requ
 	if !mine {
 		if ok {
 			g.log.Warn("guard: a payment update does not match the reservation under its request id; ignored", "request_id", requestID, "hash", p.GetPaymentHash())
+		} else {
+			g.unreserved(&p)
 		}
 		return
 	}
@@ -464,6 +490,42 @@ func (g *Guard) settleFromResponse(ctx context.Context, conn *lndgrpc.Conn, requ
 		g.commit(requestID, r, p.GetValueMsat()+p.GetFeeMsat(), p.GetPaymentHash())
 	case lnrpc.Payment_FAILED:
 		g.release(requestID, r, p.GetFailureReason().String())
+	}
+}
+
+// unreserved is told of an update, on a SendPaymentV2 stream, under a
+// request id the guard holds nothing for. Usually the payment is one the
+// guard knows by its hash: its reservation was carried over a new
+// registration, or has been settled already. If the guard knows nothing of
+// it at all, LND is making a payment the guard has no record of pricing.
+// That should not happen, so it is said loudly, and the payment is counted:
+// it gets a reservation of the guard's own, which LND's record of the payment
+// settles.
+func (g *Guard) unreserved(p *lnrpc.Payment) {
+	hash := p.GetPaymentHash()
+	if hash == "" || p.GetStatus() == lnrpc.Payment_FAILED {
+		return
+	}
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	for _, r := range g.reservations {
+		if strings.EqualFold(r.hash, hash) {
+			return
+		}
+	}
+	for _, e := range g.state.Ledger {
+		if strings.EqualFold(e.Hash, hash) {
+			return
+		}
+	}
+	msat := p.GetValueMsat() + p.GetFeeMsat()
+	g.log.Error("guard: LND reports a payment this guard has no record of pricing; it is counted against the 24-hour cap", "hash", hash, "status", p.GetStatus().String(), "msat", msat)
+	if msat <= 0 {
+		return
+	}
+	g.holdLocked(&reservation{msat: min(msat, maxMsat), at: time.Now(), hash: strings.ToLower(hash)})
+	if err := g.saveStateLocked(); err != nil {
+		g.log.Error("guard: save reservations", "err", err)
 	}
 }
 

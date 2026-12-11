@@ -7,8 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndgrpc"
 	lnrpc "github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndrpc/routerrpc"
 )
@@ -162,7 +166,144 @@ func TestRetryDelay(t *testing.T) {
 		}
 		d = retryDelay(d, false)
 	}
-	if got := retryDelay(64*time.Second, true); got != 2*time.Second {
-		t.Fatalf("after a registration that worked: %v, want 2s", got)
+	// The time without a middleware is as short as the guard can make it.
+	if got := retryDelay(64*time.Second, true); got != 0 {
+		t.Fatalf("after a registration that worked: %v, want no wait", got)
+	}
+	if got := retryDelay(0, false); got != 2*time.Second {
+		t.Fatalf("after that, a first attempt that fails: %v, want 2s", got)
+	}
+}
+
+// trackStub answers TrackPaymentV2 as the test says LND would.
+type trackStub struct {
+	routerrpc.RouterClient
+	p   *lnrpc.Payment
+	err error
+}
+
+type trackStream struct {
+	grpc.ClientStream
+	s *trackStub
+}
+
+func (t trackStream) Recv() (*lnrpc.Payment, error) { return t.s.p, t.s.err }
+
+func (s *trackStub) TrackPaymentV2(context.Context, *routerrpc.TrackPaymentRequest, ...grpc.CallOption) (routerrpc.Router_TrackPaymentV2Client, error) {
+	return trackStream{s: s}, nil
+}
+
+// For a reservation that was carried over, and is younger than LookupAfter,
+// LND's "succeeded" is believed at once and nothing else is: "not found",
+// "failed" and a record older than the request are each what LND also says
+// of a payment whose record is still on its way. Once the reservation is
+// old enough, or if it was never carried over, each of the three releases.
+func TestAYoungCarriedOverReservationTakesOnlySuccess(t *testing.T) {
+	hash := strings.Repeat("ab", 32)
+	now := time.Now()
+	old := now.Add(-time.Hour).UnixNano()
+	answers := map[string]*trackStub{
+		"not found":       {err: status.Error(codes.NotFound, "payment isn't initiated")},
+		"failed":          {p: &lnrpc.Payment{PaymentHash: hash, Status: lnrpc.Payment_FAILED, CreationTimeNs: now.UnixNano()}},
+		"an older record": {p: &lnrpc.Payment{PaymentHash: hash, Status: lnrpc.Payment_FAILED, CreationTimeNs: old}},
+		"older, paid":     {p: &lnrpc.Payment{PaymentHash: hash, Status: lnrpc.Payment_SUCCEEDED, CreationTimeNs: old}},
+		"in flight":       {p: &lnrpc.Payment{PaymentHash: hash, Status: lnrpc.Payment_IN_FLIGHT, CreationTimeNs: now.UnixNano()}},
+		"succeeded":       {p: &lnrpc.Payment{PaymentHash: hash, Status: lnrpc.Payment_SUCCEEDED, CreationTimeNs: now.UnixNano(), ValueMsat: 900, FeeMsat: 1}},
+	}
+	const reserved, spent, released = "reserved", "spent", "released"
+	for _, c := range []struct {
+		name         string
+		held         bool
+		age          time.Duration
+		want         map[string]string
+		wantSpentAmt int64
+	}{
+		{"carried over, young", true, time.Second, map[string]string{"not found": reserved, "failed": reserved, "an older record": reserved, "older, paid": reserved, "in flight": reserved, "succeeded": spent}, 901},
+		{"carried over, old enough", true, 2 * time.Minute, map[string]string{"not found": released, "failed": released, "an older record": released, "older, paid": released, "in flight": reserved, "succeeded": spent}, 901},
+		{"its own error, young", false, time.Second, map[string]string{"not found": released, "failed": released, "an older record": released, "older, paid": released, "in flight": reserved, "succeeded": spent}, 901},
+	} {
+		for answer, stub := range answers {
+			dir := t.TempDir()
+			g, err := New(Config{CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(dir, "g.sock")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &reservation{msat: 1000, at: now.Add(-c.age), hash: hash, unsure: true}
+			id := uint64(7)
+			g.stateMu.Lock()
+			if c.held {
+				g.holdLocked(r)
+				id = heldIDBase
+			} else {
+				g.reservations[id] = r
+			}
+			g.stateMu.Unlock()
+			g.resolveUnsure(context.Background(), &lndgrpc.Conn{Router: stub}, id, r)
+			g.stateMu.Lock()
+			got := released
+			if g.reservations[id] == r {
+				got = reserved
+			} else if n := len(g.state.Ledger); n == 1 {
+				got = spent
+				if g.state.Ledger[0].Msat != c.wantSpentAmt {
+					t.Errorf("%s, LND says %s: %d msat booked, want %d", c.name, answer, g.state.Ledger[0].Msat, c.wantSpentAmt)
+				}
+			}
+			g.stateMu.Unlock()
+			if got != c.want[answer] {
+				t.Errorf("%s, LND says %s: %s, want %s", c.name, answer, got, c.want[answer])
+			}
+		}
+	}
+}
+
+// An update on a SendPaymentV2 stream under a request id the guard holds
+// nothing for is, almost always, about a payment it knows by its hash. One it
+// knows nothing of is a payment LND is making that the guard never priced:
+// it is counted, by a reservation that LND's record then settles.
+func TestAPaymentTheGuardNeverPricedIsCounted(t *testing.T) {
+	dir := t.TempDir()
+	g, err := New(Config{CredentialsDir: filepath.Join(dir, "credentials"), StateDir: filepath.Join(dir, "guard"), SocketPath: filepath.Join(dir, "g.sock")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(requestID uint64, hash string, st lnrpc.Payment_PaymentStatus) {
+		raw, _ := proto.Marshal(&lnrpc.Payment{PaymentHash: hash, Status: st, ValueMsat: 5000, FeeMsat: 7})
+		g.settleFromResponse(context.Background(), nil, requestID, &lnrpc.RPCMessage{MethodFullUri: methodSendPayment, TypeName: "lnrpc.Payment", Serialized: raw})
+	}
+	count := func() (n int, msat int64) {
+		g.stateMu.Lock()
+		defer g.stateMu.Unlock()
+		for _, r := range g.reservations {
+			n, msat = n+1, msat+r.msat
+		}
+		return
+	}
+	carried, settled, unknown := strings.Repeat("aa", 32), strings.Repeat("bb", 32), strings.Repeat("cc", 32)
+	g.stateMu.Lock()
+	g.holdLocked(&reservation{msat: 1000, at: time.Now(), hash: carried})
+	g.state.Ledger = append(g.state.Ledger, LedgerEntry{At: time.Now(), Msat: 2000, Hash: settled})
+	g.stateMu.Unlock()
+
+	// Known by its hash: carried over, or settled already. Nothing new.
+	update(3, strings.ToUpper(carried), lnrpc.Payment_IN_FLIGHT)
+	update(4, settled, lnrpc.Payment_SUCCEEDED)
+	// A payment that failed spent nothing.
+	update(5, unknown, lnrpc.Payment_FAILED)
+	if n, msat := count(); n != 1 || msat != 1000 {
+		t.Fatalf("after updates about payments the guard knows: %d reservations, %d msat", n, msat)
+	}
+	// Unknown, and not failed: counted, once however often LND says so.
+	update(6, unknown, lnrpc.Payment_IN_FLIGHT)
+	update(6, unknown, lnrpc.Payment_SUCCEEDED)
+	if n, msat := count(); n != 2 || msat != 6007 {
+		t.Fatalf("after an update about a payment the guard never priced: %d reservations, %d msat, want 2 and 6007", n, msat)
+	}
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	for id, r := range g.reservations {
+		if r.hash == unknown && (id < heldIDBase || !r.held || !r.unsure) {
+			t.Errorf("the reservation made for it is filed under %d, held %v, unsure %v", id, r.held, r.unsure)
+		}
 	}
 }

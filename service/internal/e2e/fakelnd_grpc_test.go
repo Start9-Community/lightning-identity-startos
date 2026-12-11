@@ -51,6 +51,8 @@ type fakeGRPC struct {
 	pending  map[uint64]chan *lnrpc.InterceptFeedback
 	payments map[string]*fakePayment
 	drop     chan struct{} // closed to end the middleware stream, then replaced
+	// registrations counts the times a middleware has registered.
+	registrations int
 	// recordDelay is how long LND takes, after the middleware has let a
 	// payment through, to write its record of it.
 	recordDelay time.Duration
@@ -204,6 +206,12 @@ func (g *fakeGRPC) registered() string {
 	return g.caveat
 }
 
+func (g *fakeGRPC) registrationCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.registrations
+}
+
 func (g *fakeGRPC) authGRPC(ctx context.Context) error {
 	md, _ := metadata.FromIncomingContext(ctx)
 	vals := md.Get("macaroon")
@@ -256,6 +264,7 @@ func (g *fakeGRPC) RegisterRPCMiddleware(stream lnrpc.Lightning_RegisterRPCMiddl
 	}
 	g.mu.Lock()
 	g.stream, g.caveat = stream, reg.GetCustomMacaroonCaveatName()
+	g.registrations++
 	g.mu.Unlock()
 	if err := stream.Send(&lnrpc.RPCMiddlewareRequest{InterceptType: &lnrpc.RPCMiddlewareRequest_RegComplete{RegComplete: true}}); err != nil {
 		return err

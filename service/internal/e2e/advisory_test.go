@@ -369,9 +369,11 @@ func TestReservationOutlivesAReusedRequestID(t *testing.T) {
 
 	// LND restarts: the registration ends, the count begins again, and the
 	// payments in flight stay in flight.
+	registrations := r.grpc.registrationCount()
 	r.grpc.restart()
-	waitFor(t, "middleware gone", 5*time.Second, func() bool { return r.grpc.registered() == "" })
-	waitFor(t, "middleware registered again", 15*time.Second, func() bool { return r.grpc.registered() == guard.MiddlewareName })
+	waitFor(t, "middleware registered again", 15*time.Second, func() bool {
+		return r.grpc.registrationCount() > registrations && r.grpc.registered() == guard.MiddlewareName
+	})
 	third := held(5_000_000)
 	time.Sleep(time.Second) // several rounds of asking LND
 	if reserved, spent := r.window(); reserved != 35_000_000 || spent != 0 {
@@ -445,11 +447,11 @@ func TestACarriedOverReservationWaitsForLNDsRecord(t *testing.T) {
 		t.Skip("e2e")
 	}
 	// A reservation is trusted to be in LND's records once it is ten
-	// seconds old; here LND takes three and a half to write this one down,
-	// and the guard is back, asking, after two.
+	// seconds old; here LND takes two and a half to write this one down,
+	// and the guard is back, asking, at once.
 	r := newSendingRigWith(t, 60_000_000, 500_000_000, func(c *guard.Config) { c.LookupAfter = 10 * time.Second })
 	r.grpc.mu.Lock()
-	r.grpc.recordDelay = 3500 * time.Millisecond
+	r.grpc.recordDelay = 2500 * time.Millisecond
 	r.grpc.mu.Unlock()
 	inv := makeHoldInvoice(40_000_000)
 	hash := strings.Split(inv, "x")[2]
@@ -469,9 +471,11 @@ func TestACarriedOverReservationWaitsForLNDsRecord(t *testing.T) {
 		return r.grpc.payments[hash] != nil
 	}
 
+	registrations := r.grpc.registrationCount()
 	r.grpc.dropMiddleware()
-	waitFor(t, "middleware gone", 5*time.Second, func() bool { return r.grpc.registered() == "" })
-	waitFor(t, "middleware registered again", 15*time.Second, func() bool { return r.grpc.registered() == guard.MiddlewareName })
+	waitFor(t, "middleware registered again", 15*time.Second, func() bool {
+		return r.grpc.registrationCount() > registrations && r.grpc.registered() == guard.MiddlewareName
+	})
 	time.Sleep(500 * time.Millisecond) // the guard has asked, several times
 	if recorded() {
 		t.Fatal("the test is out of step: LND has already recorded the payment")
@@ -537,5 +541,33 @@ func TestGuardLetsThroughOnlyWhatCoreSends(t *testing.T) {
 	// The amount, too, which core sends with an invoice that names none.
 	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(0, false), "amt_msat": "20000000", "fee_limit_msat": "200000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
 		t.Fatalf("an amountless invoice with its amount: %q", reply)
+	}
+}
+
+// LND hands the middleware every request whole, and takes requests far larger
+// than a gRPC client receives unless told to. A request the guard could not
+// receive would end its stream with LND, and with it the registration, at the
+// caller's will. The guard receives it, refuses it by its rules, and stays.
+func TestAnOversizedRequestDoesNotEndTheRegistration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	before := r.grpc.registrationCount()
+	// 51 MiB of bytes, as JSON carries them.
+	big := strings.Repeat("A", 4*(51<<20)/3)
+	reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(1_000_000, false), "fee_limit_msat": "10000", "dest": big}, "", 60*time.Second)
+	if !strings.Contains(reply, "guard:") || !strings.Contains(reply, "larger than any") {
+		if len(reply) > 300 {
+			reply = reply[:300]
+		}
+		t.Errorf("a 51 MiB request: %q, want the guard's refusal for its size", reply)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := r.grpc.registrationCount(); got != before || r.grpc.registered() != guard.MiddlewareName {
+		t.Fatalf("the middleware registered %d time(s) more, and is now %q: the request ended the registration", got-before, r.grpc.registered())
+	}
+	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(1_000_000, false), "fee_limit_msat": "10000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
+		t.Fatalf("a payment after it: %q", reply)
 	}
 }
