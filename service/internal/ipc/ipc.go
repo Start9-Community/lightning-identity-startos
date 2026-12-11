@@ -77,6 +77,12 @@ func readFrame(r *bufio.Reader, v any) error {
 }
 
 // Server accepts connections on a unix socket and dispatches requests.
+//
+// A peer is allowed, not trusted: it may be the process this socket exists to
+// contain. Nothing it does with connections may stop the server or the
+// process around it, so their number is bounded (MaxConns), one that says
+// nothing is closed (IdleTimeout), and a failed accept is waited out, never
+// returned.
 type Server struct {
 	Path        string
 	AllowedUIDs []uint32 // empty = any peer (never use that outside tests)
@@ -84,7 +90,18 @@ type Server struct {
 	Handler     Handler
 	MaxInFlight int
 	Timeout     time.Duration
+	// MaxConns is how many connections are served at once (default 64). One
+	// more is closed as soon as it is accepted. The clients of this package
+	// hold one each.
+	MaxConns int
+	// IdleTimeout is how long a connection may go without sending a whole
+	// request before it is closed (default two minutes). A Client closes
+	// its own connection sooner than that (Client.IdleAfter), so this only
+	// ever ends a connection whose peer is not using it.
+	IdleTimeout time.Duration
 	Log         *slog.Logger
+
+	conns atomic.Int32
 }
 
 // ListenAndServe creates the socket (replacing a stale file), chmods it and
@@ -99,6 +116,15 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if s.Timeout <= 0 {
 		s.Timeout = 5 * time.Second
 	}
+	if s.MaxConns <= 0 {
+		s.MaxConns = 64
+	}
+	if s.IdleTimeout <= 0 {
+		s.IdleTimeout = 2 * time.Minute
+	}
+	// A connection is closed with whatever it is still waiting for, so the
+	// idle time is never shorter than a request may take to be answered.
+	s.IdleTimeout = max(s.IdleTimeout, 2*s.Timeout)
 	_ = os.Remove(s.Path)
 	ln, err := net.Listen("unix", s.Path)
 	if err != nil {
@@ -119,18 +145,35 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		<-ctx.Done()
 		ln.Close()
 	}()
+	return s.serve(ctx, ln)
+}
+
+// serve accepts until ctx ends or the listener is closed. Any other error
+// from Accept (no file descriptors left, above all) is waited out: the
+// process this server runs in does more than answer this socket, and must
+// not end because the socket had a bad moment.
+func (s *Server) serve(ctx context.Context, ln net.Listener) error {
+	var wait time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return err
 			}
-			return err
+			if wait = min(max(2*wait, 5*time.Millisecond), time.Second); wait == time.Second {
+				s.Log.Warn("ipc: accept failed; trying again", "socket", s.Path, "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(wait):
+			}
+			continue
 		}
+		wait = 0
 		uc, ok := conn.(*net.UnixConn)
 		if !ok {
 			conn.Close()
@@ -140,7 +183,16 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			conn.Close()
 			continue
 		}
-		go s.serveConn(ctx, uc)
+		if s.conns.Add(1) > int32(s.MaxConns) {
+			s.conns.Add(-1)
+			s.Log.Warn("ipc: too many connections, closing the new one", "socket", s.Path, "max", s.MaxConns)
+			conn.Close()
+			continue
+		}
+		go func() {
+			defer s.conns.Add(-1)
+			s.serveConn(ctx, uc)
+		}()
 	}
 }
 
@@ -186,6 +238,10 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	var inflight int32
 	for {
 		var req Request
+		// The whole of the next request within IdleTimeout, or the
+		// connection is closed: one that sends nothing, or a frame it never
+		// finishes, holds its place no longer than that.
+		_ = c.SetReadDeadline(time.Now().Add(s.IdleTimeout))
 		if err := readFrame(r, &req); err != nil {
 			return
 		}
@@ -224,9 +280,15 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 type Client struct {
 	Path    string
 	Timeout time.Duration
+	// IdleAfter is how long the connection may go unused before the next
+	// call opens a new one (default one minute). It is shorter than the
+	// server's IdleTimeout, so a call is never sent down a connection the
+	// server is about to close.
+	IdleAfter time.Duration
 
 	mu      sync.Mutex
 	conn    net.Conn
+	used    time.Time
 	reader  *bufio.Reader
 	nextID  uint64
 	pending map[uint64]chan Response
@@ -280,6 +342,14 @@ func (e *RemoteError) Error() string { return e.Msg }
 func (c *Client) send(req Request) (chan Response, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	idle := c.IdleAfter
+	if idle <= 0 {
+		idle = time.Minute
+	}
+	if c.conn != nil && len(c.pending) == 0 && time.Since(c.used) > idle {
+		c.closeLocked()
+	}
+	c.used = time.Now()
 	if c.conn == nil {
 		d := net.Dialer{Timeout: c.Timeout}
 		conn, err := d.Dial("unix", c.Path)

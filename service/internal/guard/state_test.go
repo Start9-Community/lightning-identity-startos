@@ -39,7 +39,7 @@ func TestReservationsSurviveRestart(t *testing.T) {
 		t.Fatalf("reserved after restart = %d, want 55000", got)
 	}
 	for id, r := range g2.reservations {
-		if id < restoredIDBase || !r.unsure {
+		if id < heldIDBase || !r.unsure {
 			t.Fatalf("restored reservation %d: id must be out of LND's range and marked unsure: %+v", id, r)
 		}
 	}

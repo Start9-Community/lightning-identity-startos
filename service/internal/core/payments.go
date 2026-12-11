@@ -50,6 +50,14 @@ func (e *ErrInsufficientBalance) Error() string {
 	return fmt.Sprintf("insufficient balance: %d msat available, %d msat needed including the fee reserve", e.Available, e.Need)
 }
 
+// ErrConnectionEnded is returned when the connection a payment is asked on
+// was revoked or expired after the request for it began.
+var ErrConnectionEnded = errors.New("this connection has been revoked or has expired")
+
+// ErrNotOurInvoice is returned for an invoice that carries the payment hash
+// of one this service issued but is not that invoice.
+var ErrNotOurInvoice = errors.New("this invoice has the payment hash of one issued here but is not that invoice; it is not paid")
+
 // ErrSelfPayDisabled is returned for one of this node's own invoices while
 // self-pay is off: LND cannot route to itself, so refusing early is kinder
 // than a "no route" after a timeout.
@@ -124,6 +132,13 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 	// One of our own? Then Lightning cannot carry it (a node has no route to
 	// itself) and the ledger settles it instead, if the operator allows.
 	if own, err := s.store.GetInvoice(pr.PaymentHash); err == nil {
+		// A payment hash is public, and anyone can sign another invoice
+		// around it with whatever amount and destination they like. Only
+		// the invoice this service issued is its invoice: anything else
+		// with that hash is paid neither in the ledger nor over Lightning.
+		if issued, nerr := lnd.NormalizeBolt11(own.Bolt11); nerr != nil || issued != bolt11 {
+			return nil, ErrNotOurInvoice
+		}
 		if !s.Settings().SelfPay {
 			return nil, ErrSelfPayDisabled
 		}
@@ -136,6 +151,12 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 	// under a lock so two concurrent requests cannot both squeeze under
 	// either. (The guard's caps are the hard layer behind all of this.)
 	spendMu.Lock()
+	// The connection as it is now, not as it was when the request began.
+	conn, err = s.liveConnection(conn)
+	if err != nil {
+		spendMu.Unlock()
+		return nil, err
+	}
 	// One payment per invoice: a row that is pending or settled is final
 	// until LND says otherwise. Only a failed attempt may be retried.
 	if existing, err := s.store.GetPayment(pr.PaymentHash); err == nil && existing.State != store.PaymentFailed {
@@ -433,6 +454,19 @@ func (s *Service) Adjust(id *store.Identity, amountMsat int64, note string) (*st
 	return a, nil
 }
 
+// liveConnection reads a connection again and refuses one that has ended. A
+// request holds the copy it loaded when it began, and decoding an invoice or
+// waiting for the lock can take long enough for the owner to have revoked
+// the connection since: the limits applied are the stored ones, and no
+// payment starts for a connection that is no longer active.
+func (s *Service) liveConnection(conn *store.Connection) (*store.Connection, error) {
+	cur, err := s.store.GetConnection(conn.ID)
+	if err != nil || cur.IdentityID != conn.IdentityID || !cur.Active(time.Now()) {
+		return nil, ErrConnectionEnded
+	}
+	return cur, nil
+}
+
 // payInternal settles one of this node's own invoices without a Lightning
 // payment: the payer's identity is debited, the payee's invoice is settled
 // in the ledger with the real preimage (LND returns it for its own
@@ -460,8 +494,19 @@ func (s *Service) payInternal(ctx context.Context, id *store.Identity, conn *sto
 	if len(li.RPreimage) != 32 {
 		return nil, errors.New("the node did not return the invoice preimage")
 	}
+	// The caller has checked that the invoice submitted is the one issued,
+	// so this cannot differ; it is what the payee is credited, so it is
+	// checked where the credit is made as well.
+	if inv.AmountMsat > 0 && amount != inv.AmountMsat {
+		return nil, ErrNotOurInvoice
+	}
 
 	spendMu.Lock()
+	conn, err = s.liveConnection(conn)
+	if err != nil {
+		spendMu.Unlock()
+		return nil, err
+	}
 	bal, err := s.store.IdentityBalance(id.ID)
 	if err != nil {
 		spendMu.Unlock()

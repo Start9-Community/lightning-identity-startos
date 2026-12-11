@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	mac "gopkg.in/macaroon.v2"
 
@@ -49,6 +51,11 @@ type fakeGRPC struct {
 	pending  map[uint64]chan *lnrpc.InterceptFeedback
 	payments map[string]*fakePayment
 	drop     chan struct{} // closed to end the middleware stream, then replaced
+	// registrations counts the times a middleware has registered.
+	registrations int
+	// recordDelay is how long LND takes, after the middleware has let a
+	// payment through, to write its record of it.
+	recordDelay time.Duration
 }
 
 type fakePayment struct {
@@ -60,6 +67,9 @@ type fakePayment struct {
 	Created  time.Time
 	ReqID    uint64 // middleware request id, for the late response intercept
 	Guarded  bool
+	// Gone: the caller's stream has ended (it hung up, or its deadline
+	// passed). LND sends the middleware nothing more about the request.
+	Gone bool
 }
 
 // fakeRouter is the slice of routerrpc the guard uses with the admin
@@ -102,7 +112,7 @@ func (g *fakeGRPC) release(hash string, succeed bool) {
 		p.Status, st = "FAILED", lnrpc.Payment_FAILED
 	}
 	pay := &lnrpc.Payment{PaymentHash: p.Hash, ValueMsat: p.Msat, FeeMsat: p.FeeMsat, PaymentPreimage: p.Preimage, Status: st}
-	reqID, guarded := p.ReqID, p.Guarded
+	reqID, guarded := p.ReqID, p.Guarded && !p.Gone
 	g.mu.Unlock()
 	if guarded {
 		raw, _ := proto.Marshal(pay)
@@ -118,10 +128,12 @@ func (g *fakeGRPC) trackPaymentREST(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if hasCustomCaveat(m) {
+	guarded := hasCustomCaveat(m)
+	var reqID uint64
+	if guarded {
 		g.mu.Lock()
 		g.nextReq++
-		reqID := g.nextReq
+		reqID = g.nextReq
 		g.mu.Unlock()
 		fb, err := g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: g.customCondition(m), InterceptType: &lnrpc.RPCMiddlewareRequest_StreamAuth{StreamAuth: &lnrpc.StreamAuth{MethodFullUri: "/routerrpc.Router/TrackPaymentV2"}}})
 		if err != nil {
@@ -156,6 +168,14 @@ func (g *fakeGRPC) trackPaymentREST(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"code":5,"message":"payment isn't initiated"}`, 404)
 		return
 	}
+	// LND shows the middleware every answer it gives under the caveat,
+	// this one included: the same message type a payment's own stream
+	// carries, under this request's id.
+	if guarded {
+		raw, _ := proto.Marshal(&lnrpc.Payment{PaymentHash: p.Hash, ValueMsat: p.Msat, FeeMsat: p.FeeMsat, PaymentPreimage: p.Preimage, CreationTimeNs: p.Created.UnixNano(),
+			Status: lnrpc.Payment_PaymentStatus(lnrpc.Payment_PaymentStatus_value[p.Status])})
+		_, _ = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, InterceptType: &lnrpc.RPCMiddlewareRequest_Response{Response: &lnrpc.RPCMessage{MethodFullUri: "/routerrpc.Router/TrackPaymentV2", StreamRpc: true, TypeName: "lnrpc.Payment", Serialized: raw}}})
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(append(line, '\n'))
 }
@@ -184,6 +204,12 @@ func (g *fakeGRPC) registered() string {
 		return ""
 	}
 	return g.caveat
+}
+
+func (g *fakeGRPC) registrationCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.registrations
 }
 
 func (g *fakeGRPC) authGRPC(ctx context.Context) error {
@@ -238,6 +264,7 @@ func (g *fakeGRPC) RegisterRPCMiddleware(stream lnrpc.Lightning_RegisterRPCMiddl
 	}
 	g.mu.Lock()
 	g.stream, g.caveat = stream, reg.GetCustomMacaroonCaveatName()
+	g.registrations++
 	g.mu.Unlock()
 	if err := stream.Send(&lnrpc.RPCMiddlewareRequest{InterceptType: &lnrpc.RPCMiddlewareRequest_RegComplete{RegComplete: true}}); err != nil {
 		return err
@@ -289,6 +316,19 @@ func (g *fakeGRPC) RegisterRPCMiddleware(stream lnrpc.Lightning_RegisterRPCMiddl
 			}
 		}
 	}
+}
+
+// restart is what the guard sees of an LND restart: the middleware stream
+// ends, and requests are numbered from 1 again. Payments in flight stay in
+// flight, as LND resumes them.
+func (g *fakeGRPC) restart() {
+	g.mu.Lock()
+	g.nextReq = 0
+	for _, p := range g.payments {
+		p.Gone = true
+	}
+	g.mu.Unlock()
+	g.dropMiddleware()
 }
 
 // dropMiddleware ends the registered middleware stream, as an LND restart
@@ -361,22 +401,25 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body struct {
-		PaymentRequest string `json:"payment_request"`
-		AmtMsat        string `json:"amt_msat"`
-		FeeLimitMsat   string `json:"fee_limit_msat"`
+	// The request as the REST gateway reads it: JSON into the same message
+	// the gRPC call takes, every field the caller set. The middleware is
+	// shown exactly that, so the guard's list of the fields it lets through
+	// is tried against what core really sends.
+	rawBody, _ := io.ReadAll(r.Body)
+	var body routerrpc.SendPaymentRequest
+	if err := protojson.Unmarshal(rawBody, &body); err != nil {
+		http.Error(w, `{"code":3,"message":"cannot read the request"}`, 400)
+		return
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	pr, err := decodeFakeInvoice(body.PaymentRequest)
+	pr, err := decodeFakeInvoice(body.GetPaymentRequest())
 	if err != nil {
 		http.Error(w, `{"code":3,"message":"`+err.Error()+`"}`, 400)
 		return
 	}
 	amt := pr.msat
 	if amt == 0 {
-		amt, _ = strconv.ParseInt(body.AmtMsat, 10, 64)
+		amt = body.GetAmtMsat()
 	}
-	feeLimit, _ := strconv.ParseInt(body.FeeLimitMsat, 10, 64)
 
 	g.mu.Lock()
 	g.nextReq++
@@ -394,8 +437,7 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 			refuse(w, r, fb.GetError())
 			return
 		}
-		reqAmt, _ := strconv.ParseInt(body.AmtMsat, 10, 64) // the request as the caller sent it
-		spr, _ := proto.Marshal(&routerrpc.SendPaymentRequest{PaymentRequest: body.PaymentRequest, AmtMsat: reqAmt, FeeLimitMsat: feeLimit})
+		spr, _ := proto.Marshal(&body)
 		fb, err = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, CustomCaveatCondition: cond, InterceptType: &lnrpc.RPCMiddlewareRequest_Request{Request: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "routerrpc.SendPaymentRequest", Serialized: spr}}})
 		if err != nil {
 			refuse(w, r, err.Error())
@@ -407,6 +449,17 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// LND pays an AMP invoice only when the request says so; on any other
+	// invoice it ignores the flag. It finds out after the middleware has
+	// seen the request.
+	if pr.amp && !body.GetAmp() {
+		http.Error(w, `{"code":2,"message":"invoice is an AMP invoice, but the request does not set amp"}`, 500)
+		return
+	}
+	g.mu.Lock()
+	delay := g.recordDelay
+	g.mu.Unlock()
+	time.Sleep(delay)
 	// LND refuses a second payment of a hash it has paid or is paying. The
 	// refusal comes from the handler, after the middleware accepted the
 	// request, so the middleware hears about it as an error response.
@@ -435,24 +488,48 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 		pay.Status, pay.FailureReason = lnrpc.Payment_FAILED, lnrpc.PaymentFailureReason_FAILURE_REASON_NO_ROUTE
 	}
 	rec := &fakePayment{Hash: pr.hash, Preimage: pay.PaymentPreimage, Msat: amt, FeeMsat: 1000, Status: pay.Status.String(), Created: time.Now(), ReqID: reqID, Guarded: hasCustomCaveat(m)}
-	if pr.hold {
+	if pr.hold || pr.amp {
 		rec.Status = "IN_FLIGHT"
 	}
+	// LND keeps an AMP payment under a random set id, not under the
+	// invoice's payment hash: a lookup by that hash finds nothing.
+	key := pr.hash
+	if pr.amp {
+		id := make([]byte, 32)
+		_, _ = rand.Read(id)
+		key = hex.EncodeToString(id)
+	}
 	g.mu.Lock()
-	g.payments[pr.hash] = rec
+	g.payments[key] = rec
 	g.mu.Unlock()
-	if pr.hold {
+	if pr.hold || pr.amp {
 		// no_inflight_updates: nothing is written; the stream just stays open.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
-		<-r.Context().Done()
-		// The caller hung up. LND tells the middleware the stream ended in
-		// an error; the payment itself is untouched and still in flight.
-		if hasCustomCaveat(m) {
-			_, _ = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, InterceptType: &lnrpc.RPCMiddlewareRequest_Response{Response: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "error", Serialized: []byte("context canceled"), IsError: true}}})
+		// The stream ends in one of two ways, and LND treats them
+		// differently. A caller that hangs up gets no error from the
+		// handler, so the middleware is told nothing. A caller whose own
+		// deadline passes (Grpc-Timeout, as the REST gateway takes it)
+		// gets "deadline exceeded", and the middleware hears that error.
+		// Either way the payment is untouched and still in flight.
+		var deadline <-chan time.Time
+		if d := fakeGrpcTimeout(r.Header.Get("Grpc-Timeout")); d > 0 {
+			deadline = time.After(d)
+		}
+		expired := false
+		select {
+		case <-r.Context().Done():
+		case <-deadline:
+			expired = true
+		}
+		g.mu.Lock()
+		rec.Gone = true
+		g.mu.Unlock()
+		if expired && hasCustomCaveat(m) {
+			_, _ = g.intercept(&lnrpc.RPCMiddlewareRequest{RequestId: reqID, InterceptType: &lnrpc.RPCMiddlewareRequest_Response{Response: &lnrpc.RPCMessage{MethodFullUri: method, StreamRpc: true, TypeName: "error", Serialized: []byte("context deadline exceeded"), IsError: true}}})
 		}
 		return
 	}
@@ -468,7 +545,19 @@ func (g *fakeGRPC) sendPaymentREST(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(append(line, '\n'))
 }
 
-// fakeInvoice is "lnfakex<msat>x<hash32hex>[xfail|xhold]": lowercase
+// fakeGrpcTimeout reads a Grpc-Timeout header in milliseconds ("300m").
+func fakeGrpcTimeout(h string) time.Duration {
+	if !strings.HasSuffix(h, "m") {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(h, "m"))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Millisecond
+}
+
+// fakeInvoice is "lnfakex<msat>x<hash32hex>[xfail|xhold|xamp]": lowercase
 // alphanumerics only, like a real bolt11, with "x" (not a hex digit) as the
 // separator.
 type fakeInvoice struct {
@@ -476,6 +565,7 @@ type fakeInvoice struct {
 	hash string
 	fail bool
 	hold bool
+	amp  bool // an AMP invoice, which the recipient holds
 }
 
 func makeFakeInvoice(msat int64, fail bool) string {
@@ -502,7 +592,7 @@ func decodeFakeInvoice(s string) (*fakeInvoice, error) {
 	}
 	out := &fakeInvoice{msat: msat, hash: parts[2]}
 	if len(parts) > 3 {
-		out.fail, out.hold = parts[3] == "fail", parts[3] == "hold"
+		out.fail, out.hold, out.amp = parts[3] == "fail", parts[3] == "hold", parts[3] == "amp"
 	}
 	return out, nil
 }

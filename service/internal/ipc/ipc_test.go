@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -80,6 +83,179 @@ func TestPeerUIDRejected(t *testing.T) {
 	c := &Client{Path: sock, Timeout: 500 * time.Millisecond}
 	if err := c.Call(ctx, "x", nil, nil); err == nil {
 		t.Fatal("call from a disallowed uid should fail")
+	}
+}
+
+// An allowed peer may be the process the socket is there to contain. However
+// many connections it opens, the server holds a fixed number: one more is
+// closed at once, and a place comes free when a connection ends.
+func TestConnectionsAreBounded(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "t.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &Server{Path: sock, MaxConns: 4, Handler: func(ctx context.Context, req Request) (any, error) { return "ok", nil }}
+	go srv.ListenAndServe(ctx)
+	time.Sleep(50 * time.Millisecond)
+
+	// closed reports whether the server has closed its end.
+	closed := func(c net.Conn) bool {
+		_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err := c.Read(make([]byte, 1))
+		return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
+	}
+	var held []net.Conn
+	for i := 0; i < 4; i++ {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		held = append(held, c)
+	}
+	time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 20; i++ {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !closed(c) {
+			t.Fatalf("connection %d past the limit was kept", i+1)
+		}
+		c.Close()
+	}
+	if n := srv.conns.Load(); n != 4 {
+		t.Fatalf("%d connections held, want 4", n)
+	}
+	for i, c := range held {
+		if closed(c) {
+			t.Fatalf("connection %d, within the limit, was closed", i+1)
+		}
+	}
+	// A place comes free, and the server answers through it.
+	held[0].Close()
+	time.Sleep(50 * time.Millisecond)
+	cl := &Client{Path: sock, Timeout: time.Second}
+	defer cl.Close()
+	var out string
+	if err := cl.Call(ctx, "x", nil, &out); err != nil || out != "ok" {
+		t.Fatalf("a call once a place is free: %v %q", err, out)
+	}
+}
+
+// A connection that says nothing, or begins a frame and never ends it, is
+// closed. A Client is not caught by that: it leaves an idle connection
+// before the server does.
+func TestAnIdleConnectionIsClosed(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "t.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &Server{Path: sock, Timeout: 100 * time.Millisecond, IdleTimeout: 400 * time.Millisecond, Handler: func(ctx context.Context, req Request) (any, error) { return "ok", nil }}
+	go srv.ListenAndServe(ctx)
+	time.Sleep(50 * time.Millisecond)
+
+	for name, begin := range map[string][]byte{"silent": nil, "half a frame": {0, 0, 0, 40, '{'}} {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write(begin); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_ = c.SetReadDeadline(start.Add(3 * time.Second))
+		if _, err := c.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("%s: the connection was still open after 3 s (%v)", name, err)
+		}
+		if took := time.Since(start); took < 300*time.Millisecond {
+			t.Fatalf("%s: closed after %v, before it had been idle", name, took)
+		}
+		c.Close()
+	}
+	waitConns := func(want int32) {
+		t.Helper()
+		for i := 0; i < 100 && srv.conns.Load() != want; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := srv.conns.Load(); n != want {
+			t.Fatalf("%d connections held, want %d", n, want)
+		}
+	}
+	waitConns(0)
+
+	cl := &Client{Path: sock, Timeout: time.Second, IdleAfter: 150 * time.Millisecond}
+	defer cl.Close()
+	call := func(when string) net.Conn {
+		t.Helper()
+		var out string
+		if err := cl.Call(ctx, "x", nil, &out); err != nil || out != "ok" {
+			t.Fatalf("a call %s: %v %q", when, err, out)
+		}
+		cl.mu.Lock()
+		defer cl.mu.Unlock()
+		return cl.conn
+	}
+	first := call("on a new connection")
+	if call("straight after") != first {
+		t.Fatal("a connection in use was replaced")
+	}
+	time.Sleep(250 * time.Millisecond) // past IdleAfter, short of IdleTimeout
+	if call("after the connection had been idle") == first {
+		t.Fatal("the client went on using a connection the server may be about to close")
+	}
+	waitConns(1)
+}
+
+// failingListener fails its first Accepts the way a process out of file
+// descriptors does.
+type failingListener struct {
+	net.Listener
+	left atomic.Int32
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if l.left.Add(-1) >= 0 {
+		return nil, &net.OpError{Op: "accept", Net: "unix", Err: errors.New("too many open files")}
+	}
+	return l.Listener.Accept()
+}
+
+// A failed accept does not end the server, and with it the process: it is
+// waited out.
+func TestAFailedAcceptIsWaitedOut(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "t.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	fl := &failingListener{Listener: ln}
+	fl.left.Store(5)
+	srv := &Server{Path: sock, MaxInFlight: 8, MaxConns: 8, Timeout: time.Second, IdleTimeout: time.Minute, Log: slog.Default(), Handler: func(ctx context.Context, req Request) (any, error) { return "ok", nil }}
+	ended := make(chan error, 1)
+	go func() { ended <- srv.serve(ctx, fl) }()
+
+	cl := &Client{Path: sock, Timeout: 3 * time.Second}
+	defer cl.Close()
+	var out string
+	if err := cl.Call(ctx, "x", nil, &out); err != nil || out != "ok" {
+		t.Fatalf("a call after the accepts that failed: %v %q", err, out)
+	}
+	select {
+	case err := <-ended:
+		t.Fatalf("the server ended: %v", err)
+	default:
+	}
+	cancel()
+	ln.Close()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Fatalf("on shutdown: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server did not end when asked to")
 	}
 }
 

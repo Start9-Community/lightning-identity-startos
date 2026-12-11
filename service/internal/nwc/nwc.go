@@ -415,9 +415,11 @@ func (s *Service) handle(ctx context.Context, ev *nostr.Event, relayURL string) 
 		s.log.Info("nwc: request", "method", req.Method, "identity", id.Address(), "connection", conn.Label, "client", ev.PubKey, "encryption", scheme, "ok", true)
 		res.Result = result
 	}
-	used := time.Now().UTC()
-	conn.LastUsedAt = &used
-	_ = s.core.Store().PutConnection(conn)
+	// Only the time is written. The copy of the connection this request
+	// has held since it started may be a minute old, and writing it back
+	// whole would undo whatever happened to the connection meanwhile: a
+	// revocation above all.
+	_ = s.core.Store().TouchConnection(conn.ID, time.Now().UTC())
 	s.respond(ctx, id, conn, ev, scheme, relayURL, res)
 }
 
@@ -629,6 +631,8 @@ func (s *Service) payInvoice(ctx context.Context, id *store.Identity, conn *stor
 		switch {
 		case errors.Is(err, core.ErrSendingDisabled):
 			return nil, fail(ErrRestricted, "sending is not enabled on this wallet service")
+		case errors.Is(err, core.ErrConnectionEnded):
+			return nil, fail(ErrUnauthorized, err.Error())
 		case errors.Is(err, core.ErrSelfPayDisabled):
 			return nil, fail(ErrOther, err.Error())
 		case errors.Is(err, core.ErrPaymentPending):
@@ -793,7 +797,7 @@ func (s *Service) paymentSent(p *store.Payment) {
 		return
 	}
 	conn, err := s.core.Store().GetConnection(p.ConnectionID)
-	if err != nil || !conn.Notify {
+	if err != nil || !conn.Notify || !conn.Active(time.Now()) {
 		return
 	}
 	body, _ := json.Marshal(map[string]any{"notification_type": "payment_sent", "notification": s.paymentTransaction(p)})
@@ -1141,6 +1145,12 @@ func (s *Service) transaction(inv *store.Invoice) map[string]any {
 			state = "expired"
 		}
 	}
+	// What arrived, once something has: a payer may send more than the
+	// invoice asks, and the balance counts what was paid.
+	amount := inv.AmountMsat
+	if inv.State == store.InvoiceSettled && inv.AmtPaidMsat > 0 {
+		amount = inv.AmtPaidMsat
+	}
 	tx := map[string]any{
 		"type":             "incoming",
 		"state":            state,
@@ -1148,7 +1158,7 @@ func (s *Service) transaction(inv *store.Invoice) map[string]any {
 		"description":      inv.Description,
 		"description_hash": inv.DescriptionHash,
 		"payment_hash":     inv.PaymentHash,
-		"amount":           inv.AmountMsat,
+		"amount":           amount,
 		"fees_paid":        0,
 		"created_at":       inv.CreatedAt.Unix(),
 		"expires_at":       inv.ExpiresAt.Unix(),

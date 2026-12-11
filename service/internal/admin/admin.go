@@ -947,11 +947,10 @@ func (s *Server) connectionRevoke(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	now := time.Now().UTC()
-	conn.RevokedAt = &now
-	if err := s.o.Core.Store().PutConnection(conn); err == nil {
-		s.o.Core.PublishIdentities()
+	if err := s.o.Core.RevokeConnection(conn.ID); err == nil {
 		s.setFlash(r, flash{Title: "Revoked", Message: "The app can no longer use this connection."})
+	} else {
+		s.setFlash(r, flash{Title: "Not revoked", Message: err.Error(), Error: true})
 	}
 	http.Redirect(w, r, "/identities/"+conn.IdentityID, http.StatusSeeOther)
 }

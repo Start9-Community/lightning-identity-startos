@@ -86,6 +86,7 @@ type fakeInvoiceRow struct {
 	SettleIdx int64
 	Created   int64
 	SettledAt int64 // unix seconds; 0 means "now" when asked
+	PaidMsat  int64 // what the payer sent; 0 means exactly ValueMsat
 }
 
 // bolt11 renders the fake's decodable invoice form for this row.
@@ -526,7 +527,11 @@ func (i *fakeInvoiceRow) json() map[string]any {
 		"payment_request": i.bolt11(), "description_hash": base64.StdEncoding.EncodeToString(i.DescHash), "memo": i.Memo,
 	}
 	if i.Settled {
-		out["amt_paid_msat"] = fmt.Sprint(i.ValueMsat)
+		paid := i.ValueMsat
+		if i.PaidMsat > 0 {
+			paid = i.PaidMsat
+		}
+		out["amt_paid_msat"] = fmt.Sprint(paid)
 		at := i.SettledAt
 		if at == 0 {
 			at = time.Now().Unix()

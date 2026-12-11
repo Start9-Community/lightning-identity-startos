@@ -353,9 +353,11 @@ func TestTheGuardLeavesAtOnceWhenItsMacaroonIsRevoked(t *testing.T) {
 		return err == nil && st.Size() > 0
 	})
 	// A restart of LND alone is not a reason to leave.
+	registrations := grpcFake.registrationCount()
 	grpcFake.dropMiddleware()
-	waitFor(t, "middleware gone", 5*time.Second, func() bool { return grpcFake.registered() == "" })
-	waitFor(t, "middleware registered again after a plain restart", 10*time.Second, func() bool { return grpcFake.registered() == guard.MiddlewareName })
+	waitFor(t, "middleware registered again after a plain restart", 10*time.Second, func() bool {
+		return grpcFake.registrationCount() > registrations && grpcFake.registered() == guard.MiddlewareName
+	})
 	select {
 	case code := <-exited:
 		t.Fatalf("the guard exited (%d) though LND accepts its macaroon", code)

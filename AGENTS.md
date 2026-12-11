@@ -52,5 +52,26 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   default: `NewIdentity` takes the domain, and the Admin UI asks for it. The stored
   `primaryUrl` and `LEGACY_DOMAIN` exist only to place identities and a site from before
   this; do not give them a second use. `docs/design.md` § 16 has the rules and the reasons.
+- A record a request loaded when it began is stale by the time it ends. Never write one
+  back whole: change a stored record in one transaction that reads it first
+  (`store.TouchConnection`, `store.RevokeConnection`, `store.UpdateInvoice`). A
+  connection's revocation is never undone, and `store.PutConnection` enforces it.
+- A payment hash is public. One of this service's own invoices is settled in the ledger
+  only when the invoice submitted is the invoice issued, never one that shares its hash.
+- The guard tracks a payment by its invoice's payment hash, and lets through only the
+  `SendPaymentV2` fields core sends (`sendFields` in `guard/middleware.go`). A field core
+  starts to send is added there only after checking that it cannot make LND file the
+  payment under another id, or take time of the caller's choosing before LND writes its
+  record. A reservation is settled only by its own `SendPaymentV2` stream naming its
+  payment hash, or by asking LND about that hash; never by a request id alone, which LND
+  reuses after a restart. LND asked about a payment it has not yet written down says "not
+  found": the guard does not act on that for a reservation it has only just carried over.
+- A peer allowed on a socket is not trusted: it may be the process the socket contains.
+  Nothing it does with connections may stop the server's process (`ipc.Server` bounds
+  their number, closes idle ones, and never returns on a failed accept).
+- The caps hold while the guard is registered as LND's middleware. Nothing a caller sends
+  may end the guard's stream with LND (it receives a message of any size), and when the
+  stream does end the guard registers again without waiting (`retryDelay`; a short wait
+  only after a registration that ended within seconds, or an attempt that failed).
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

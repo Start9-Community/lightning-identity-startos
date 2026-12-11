@@ -275,13 +275,56 @@ func (s *Store) DeleteIdentity(id string) error {
 // ---- connections ----
 
 // PutConnection inserts or updates a connection and its pubkey index.
+//
+// A revocation is never undone. The caller's copy may be older than the
+// record (a request loads its connection when it starts and may run for a
+// minute), so a copy that does not know of a revocation does not erase it:
+// the stored one is kept, and written into the caller's copy as well.
 func (s *Store) PutConnection(c *Connection) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
+		var cur Connection
+		if err := get(tx.Bucket(bConnections), c.ID, &cur); err == nil && cur.RevokedAt != nil && c.RevokedAt == nil {
+			c.RevokedAt = cur.RevokedAt
+		}
 		if err := tx.Bucket(bConnByPK).Put([]byte(c.ClientPubkey), []byte(c.ID)); err != nil {
 			return err
 		}
 		return put(tx.Bucket(bConnections), c.ID, c)
 	})
+}
+
+// TouchConnection notes when a connection was last used and changes nothing
+// else: the record is read and written in one transaction, so nothing a
+// request has been holding since it started is written back.
+func (s *Store) TouchConnection(id string, at time.Time) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		var c Connection
+		if err := get(tx.Bucket(bConnections), id, &c); err != nil {
+			return err
+		}
+		c.LastUsedAt = &at
+		return put(tx.Bucket(bConnections), id, &c)
+	})
+}
+
+// RevokeConnection marks a connection revoked, in one transaction, and
+// returns it. One already revoked keeps the time it was first revoked at.
+func (s *Store) RevokeConnection(id string, at time.Time) (*Connection, error) {
+	var c Connection
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		if err := get(tx.Bucket(bConnections), id, &c); err != nil {
+			return err
+		}
+		if c.RevokedAt != nil {
+			return nil
+		}
+		c.RevokedAt = &at
+		return put(tx.Bucket(bConnections), id, &c)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 // GetConnection fetches by id.
