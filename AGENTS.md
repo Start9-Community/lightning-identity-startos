@@ -56,6 +56,10 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   back whole: change a stored record in one transaction that reads it first
   (`store.TouchConnection`, `store.RevokeConnection`, `store.UpdateInvoice`). A
   connection's revocation is never undone, and `store.PutConnection` enforces it.
+- An amount is a number from outside: an app's, an invoice's, a payer's. Bound it before it
+  is added to anything (`core.MaxLedgerMsat`, an identity's limits), and add amounts that
+  decide whether a payment may be made with `amount.Add` and `amount.Sub`, which stop at
+  the ends of int64. A sum that wraps turns "far too much" into "less than nothing".
 - A payment hash is public. One of this service's own invoices is settled in the ledger
   only when the invoice submitted is the invoice issued, never one that shares its hash.
 - The guard tracks a payment by its invoice's payment hash, and lets through only the

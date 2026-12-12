@@ -37,6 +37,11 @@ var SendWait = (PaymentTimeoutSecond + 15) * time.Second
 // ErrSendingDisabled is returned while no spend credential exists.
 var ErrSendingDisabled = errors.New("sending is not enabled on this service")
 
+// ErrAmountOutOfRange is returned for an amount no payment can have: more
+// than the bitcoin supply, or one whose total with its fee limit does not
+// fit. Nothing is written and nothing is asked of LND or the guard.
+var ErrAmountOutOfRange = errors.New("amount is out of range")
+
 // ErrBudget is returned when a connection's own budget would be exceeded.
 type ErrBudget struct{ Msg string }
 
@@ -126,6 +131,17 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 	if amount <= 0 {
 		return nil, errors.New("the invoice has no amount; pass one")
 	}
+	// An amount is a number from outside, the app's or the invoice's, and
+	// everything below adds to it. One near the top of int64 made amount
+	// plus fee limit wrap round to a negative total, which every check
+	// passed; and the pending row then wrapped the identity's balance and
+	// the connection's spending the same way for as long as it was pending,
+	// so that a second payment in that time was checked against nothing.
+	// More than there is bitcoin is refused here, before any sum and before
+	// anything is written.
+	if amount > MaxLedgerMsat {
+		return nil, ErrAmountOutOfRange
+	}
 	if int64(pr.Timestamp)+int64(pr.Expiry) < time.Now().Unix() {
 		return nil, errors.New("the invoice has expired")
 	}
@@ -146,6 +162,9 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 	}
 	feeLimit := FeeLimit(amount, s.Settings())
 	total := amount + feeLimit
+	if feeLimit < 0 || total < amount {
+		return nil, ErrAmountOutOfRange
+	}
 
 	// Soft limits: the identity's balance, then the connection's own limits,
 	// under a lock so two concurrent requests cannot both squeeze under
@@ -185,7 +204,7 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 			spendMu.Unlock()
 			return nil, err
 		}
-		if spent+total > conn.BudgetMsat {
+		if sumMsat(spent, total) > conn.BudgetMsat {
 			spendMu.Unlock()
 			return nil, &ErrBudget{fmt.Sprintf("payment of %d msat would exceed this connection's budget (%d of %d msat used)", total, spent, conn.BudgetMsat)}
 		}
@@ -419,8 +438,12 @@ func (s *Service) Balance(identityID string) (store.Balance, error) {
 	return s.store.IdentityBalance(identityID)
 }
 
-// MaxLedgerMsat bounds each adjustment and an identity's net adjustment total.
+// MaxLedgerMsat bounds each adjustment, an identity's net adjustment total,
+// and the amount of a payment.
 const MaxLedgerMsat = amount.SupplyMsat
+
+// sumMsat adds two amounts without wrapping (amount.Add).
+func sumMsat(a, b int64) int64 { return amount.Add(a, b) }
 
 // Adjust credits or debits an identity's balance without moving funds on LND.
 // It serializes with payment balance checks. A representable legacy
@@ -526,7 +549,7 @@ func (s *Service) payInternal(ctx context.Context, id *store.Identity, conn *sto
 			spendMu.Unlock()
 			return nil, err
 		}
-		if spent+amount > conn.BudgetMsat {
+		if sumMsat(spent, amount) > conn.BudgetMsat {
 			spendMu.Unlock()
 			return nil, &ErrBudget{fmt.Sprintf("payment of %d msat would exceed this connection's budget (%d of %d msat used)", amount, spent, conn.BudgetMsat)}
 		}
