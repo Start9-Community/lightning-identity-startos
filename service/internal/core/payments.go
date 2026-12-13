@@ -442,7 +442,9 @@ func (s *Service) Balance(identityID string) (store.Balance, error) {
 // and the amount of a payment.
 const MaxLedgerMsat = amount.SupplyMsat
 
-// sumMsat adds two amounts without wrapping (amount.Add).
+// sumMsat is amount.Add, which adds two amounts without wrapping, under a
+// name the functions here can use: PayInvoice and payInternal each have a
+// variable called amount, which hides the package inside them.
 func sumMsat(a, b int64) int64 { return amount.Add(a, b) }
 
 // Adjust credits or debits an identity's balance without moving funds on LND.
