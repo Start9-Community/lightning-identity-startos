@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -204,6 +205,44 @@ func TestSealerAndReseal(t *testing.T) {
 	}
 	if _, err := s1.Open(id.ZapSecretEnc); err == nil {
 		t.Fatal("old key must not open resealed value")
+	}
+}
+
+// A row with an amount no payment can have must count as far too much,
+// never as less than nothing: these sums are what a payment is checked
+// against. They wrapped, and a pending row of that kind made an identity's
+// balance read nine quintillion msat too high and a connection's spending
+// that much below zero.
+func TestBalanceSumsDoNotWrap(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	const huge, fee = int64(math.MaxInt64), int64(92233720368547758)
+	for i, p := range []*Payment{
+		{PaymentHash: "p1", AmountMsat: huge, FeeLimitMsat: fee, State: PaymentPending},
+		{PaymentHash: "p2", AmountMsat: huge - 5, FeeLimitMsat: fee, State: PaymentPending},
+		{PaymentHash: "p3", AmountMsat: huge, FeeMsat: fee, State: PaymentSettled},
+	} {
+		p.IdentityID, p.ConnectionID, p.CreatedAt = "a", "c", now.Add(time.Duration(i)*time.Second)
+		if err := s.PutPayment(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PutInvoice(&Invoice{PaymentHash: "i1", IdentityID: "a", AmountMsat: 10_000, AmtPaidMsat: 10_000, State: InvoiceSettled, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.IdentityBalance("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.InFlight != huge || b.Sent != huge || b.Available >= 0 {
+		t.Fatalf("balance %+v: in flight and sent should stop at the largest int64, and nothing be available", b)
+	}
+	if spent, err := s.ConnectionSpent("c", time.Time{}); err != nil || spent != huge {
+		t.Fatalf("connection spent %d (%v), want it to stop at the largest int64", spent, err)
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
 )
 
 var (
@@ -805,9 +807,9 @@ func (s *Store) ConnectionSpent(connectionID string, since time.Time) (int64, er
 			}
 			switch p.State {
 			case PaymentSettled:
-				sum += p.AmountMsat + p.FeeMsat
+				sum = amount.Add(sum, amount.Add(p.AmountMsat, p.FeeMsat))
 			case PaymentPending:
-				sum += p.AmountMsat + p.FeeLimitMsat
+				sum = amount.Add(sum, amount.Add(p.AmountMsat, p.FeeLimitMsat))
 			}
 		}
 		return nil
@@ -893,9 +895,9 @@ func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 				continue
 			}
 			if i.AmtPaidMsat > 0 {
-				b.Received += i.AmtPaidMsat
+				b.Received = amount.Add(b.Received, i.AmtPaidMsat)
 			} else {
-				b.Received += i.AmountMsat
+				b.Received = amount.Add(b.Received, i.AmountMsat)
 			}
 		}
 		c = tx.Bucket(bPayByIdent).Cursor()
@@ -907,9 +909,9 @@ func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 			}
 			switch p.State {
 			case PaymentSettled:
-				b.Sent += p.AmountMsat + p.FeeMsat
+				b.Sent = amount.Add(b.Sent, amount.Add(p.AmountMsat, p.FeeMsat))
 			case PaymentPending:
-				b.InFlight += p.AmountMsat + p.FeeLimitMsat
+				b.InFlight = amount.Add(b.InFlight, amount.Add(p.AmountMsat, p.FeeLimitMsat))
 			}
 		}
 		c = tx.Bucket(bAdjByIdent).Cursor()
@@ -919,10 +921,12 @@ func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 			if err := get(adj, string(k[len(prefix)+8:]), &a); err != nil {
 				continue
 			}
-			b.Adjusted += a.AmountMsat
+			b.Adjusted = amount.Add(b.Adjusted, a.AmountMsat)
 		}
 		return nil
 	})
-	b.Available = b.Received + b.Adjusted - b.Sent - b.InFlight
+	// None of these sums wraps (amount.Add): a row with an amount no payment
+	// can have counts as far too much, never as less than nothing.
+	b.Available = amount.Sub(amount.Sub(amount.Add(b.Received, b.Adjusted), b.Sent), b.InFlight)
 	return b, err
 }
