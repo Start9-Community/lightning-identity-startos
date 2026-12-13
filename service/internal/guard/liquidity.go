@@ -24,6 +24,10 @@ import (
 // status often; LND is asked for its channels at most this often.
 var LiquidityTTL = 30 * time.Second
 
+// MaxListed is how many channels the summary lists, the first of them in
+// the order of the page.
+const MaxListed = 500
+
 // ChannelLiquidity is one channel's row.
 type ChannelLiquidity struct {
 	Peer           string `json:"peer"`   // the peer's alias, "" when LND knows none
@@ -90,6 +94,11 @@ func Summarize(chs []lnd.Channel, now time.Time) *Liquidity {
 		}
 		return a.CanSendMsat+a.CanReceiveMsat > b.CanSendMsat+b.CanReceiveMsat
 	})
+	// The totals are of every channel; the rows stop at MaxListed, so that
+	// the status stays a size the socket carries whatever the node has.
+	if len(l.List) > MaxListed {
+		l.List = l.List[:MaxListed]
+	}
 	return l
 }
 

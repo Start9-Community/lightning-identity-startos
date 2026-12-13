@@ -23,9 +23,10 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   Each lives in a folder only its server's uid can write (`run/guard/`, `run/core/`) and is
   mounted only where it is dialled; never make one writable by another uid, or that process
   can bind the path first and impersonate the server to its clients.
-- The guard bakes under two LND root keys of its own (`guard.ReceiveRootKeyID`,
-  `guard.SpendRootKeyID`), never key 0, deletes both before its first bake and the spend key
-  whenever sending goes off. Do not bake anything under key 0 or add a bake that skips the
+- The guard bakes under an LND root key of its own (`guard.ReceiveRootKeyID`), never key 0,
+  and deletes it before its first bake. It also deletes `guard.RetiredSpendRootKeyID` at
+  every start: versions before 0.2.0:0 baked a spend credential under it, and nothing is
+  baked under it again. Do not bake anything under key 0 or add a bake that skips the
   deletion: revoking this service's credentials must never require LND's Revoke Macaroons.
 - The fake LND in `internal/e2e` answers a refused macaroon as LND does (HTTP 500, code 2,
   LND's wording). Keep it that way; `lnd.IsPermissionDenied` goes by that wording because
@@ -57,25 +58,63 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   (`store.TouchConnection`, `store.RevokeConnection`, `store.UpdateInvoice`). A
   connection's revocation is never undone, and `store.PutConnection` enforces it.
 - An amount is a number from outside: an app's, an invoice's, a payer's. Bound it before it
-  is added to anything (`core.MaxLedgerMsat`, an identity's limits), and add amounts that
-  decide whether a payment may be made with `amount.Add` and `amount.Sub`, which stop at
-  the ends of int64. A sum that wraps turns "far too much" into "less than nothing".
+  is added to anything (`core.MaxLedgerMsat`, an identity's limits). A sum that wraps turns
+  "far too much" into "less than nothing", and one that stops at the ends of int64 at
+  every step can still misstate a total that fits. Sum stored rows whole with
+  `amount.Total` and bring the result to int64 once; compare with a limit by subtracting
+  on the side that cannot wrap (`core.withinConnectionLimits`: spent > budget - cost).
+- An operator's debit may take an identity's balance below zero; that is allowed, and the
+  Admin UI shows it. `get_balance` never sends a negative number: it sends 0. Client
+  libraries read the field as unsigned and fail on a minus sign.
 - A payment hash is public. One of this service's own invoices is settled in the ledger
   only when the invoice submitted is the invoice issued, never one that shares its hash.
-- The guard tracks a payment by its invoice's payment hash, and lets through only the
-  `SendPaymentV2` fields core sends (`sendFields` in `guard/middleware.go`). A field core
-  starts to send is added there only after checking that it cannot make LND file the
-  payment under another id, or take time of the caller's choosing before LND writes its
-  record. A reservation is settled only by its own `SendPaymentV2` stream naming its
-  payment hash, or by asking LND about that hash; never by a request id alone, which LND
-  reuses after a restart. LND asked about a payment it has not yet written down says "not
-  found": the guard does not act on that for a reservation it has only just carried over.
+- The guard makes every payment (`guard/pay.go`); core holds no credential LND will pay on
+  and has no code that sends one. Never give core such a credential, and never register an
+  RPC middleware to check payments instead: a process that does not control LND's request
+  path cannot rely on the order of checks inside it (`docs/design.md` § 18). The guard builds the `SendPaymentV2` request
+  itself; nothing of the caller's goes into it but the invoice, the fee limit, and an
+  amount for an invoice that names none. A field added to that request is added only after
+  checking that it cannot make LND file the payment under another id than the invoice's
+  payment hash (AMP does, and is refused).
+- A reservation is written to disk before the call is made and is settled only by the
+  guard's own stream or by LND's record of that payment hash. No message from core and no
+  timer settles, releases or replaces one, and neither does an error on the guard's call,
+  whatever its status code. LND asked about a payment it has not yet written down shows
+  nothing of it: that is believed only when one guard process has seen it twice,
+  `LookupAfter` apart (`absentTwice`). Even then a reservation is given back only if LND
+  had answered the guard's call with an error. Where the guard heard nothing, LND may
+  have made the payment and its record been deleted: the amount stays counted and the
+  payment is `unresolved`, for the operator (`shelvePayment`).
+- LND keeps one record per payment hash, and it is not always the guard's payment. Never
+  decide whose it is by comparing a clock with LND's. A payment the guard makes carries
+  the mark of the record that was there before it asked (`payment.before`); a record with
+  that mark is not its own and any other is. Only a payment taken over from a version
+  before 0.2.0:0, which has no mark, goes by the record's creation time, and where that
+  does not fit the guard says nothing and leaves it to the operator (`shelvePayment`).
+- What an earlier version left in `state.json` is taken over once, at the first start
+  (`State.Layout`). A ledger entry is a spend; never follow one again at a later start.
+- `payment` answers only for payments the guard made, from the guard's own record, never
+  by asking LND on core's behalf.
+- Giving a reservation up, raising a cap, enabling sending and changing the two limits are
+  the operator's, through files only the guard and the package runtime can reach
+  (`guard/authorization.json`, `guard/release.json`). Nothing core can send does any of
+  them. A release goes by LND's record, never by the request alone, and never by one
+  reading of a record that has not ended: the payment must be old enough, and the guard
+  must have watched the record stand unchanged (`quietFor`). A payment taken over from a
+  version before 0.2.0:0 is not released at all while its record has not ended. A released payment stays in
+  the guard's books, holding nothing, until LND's record ends, and is booked if LND pays it.
+- The guard says "unknown" for a payment it never made and for one it has forgotten, and
+  says with it where its record begins (`record_since`). Core treats "unknown" as "never
+  made" only of a payment begun after that. Anything that makes the guard forget must
+  move that time.
+- The guard gives out a preimage only for a payment it followed to its end. Core books no
+  more for a payment than the row asked for, whatever a result says.
+- An answer on a socket may be larger than a request (`ipc.MaxResponse`, `ipc.MaxFrame`),
+  because the server is the side whose word is taken. A message too large to send must
+  fail by itself and never close the connection: other calls, payments among them, are
+  waiting on it. Keep the guard's status bounded (`guard.MaxListed`).
 - A peer allowed on a socket is not trusted: it may be the process the socket contains.
   Nothing it does with connections may stop the server's process (`ipc.Server` bounds
   their number, closes idle ones, and never returns on a failed accept).
-- The caps hold while the guard is registered as LND's middleware. Nothing a caller sends
-  may end the guard's stream with LND (it receives a message of any size), and when the
-  stream does end the guard registers again without waiting (`retryDelay`; a short wait
-  only after a registration that ended within seconds, or an attempt that failed).
 - Everything the internet can send core goes through `internal/e2e`; keep that test green
   and extend it with every protocol change.

@@ -1,16 +1,8 @@
 package e2e
 
 import (
-	"bytes"
-	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +11,6 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip44"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
-	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
-	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
@@ -208,45 +198,6 @@ func TestRotatedConnectionsStayRevoked(t *testing.T) {
 	}
 }
 
-// The guard reserves a payment under its invoice's payment hash and asks LND
-// about that hash when the outcome is unknown. LND keeps an AMP payment
-// under another id, so for one of those "LND knows nothing of this hash"
-// would be true while the payment is in flight. Core never asks for AMP; a
-// compromised core could, and the guard refuses it.
-func TestGuardRefusesAMP(t *testing.T) {
-	if testing.Short() {
-		t.Skip("e2e")
-	}
-	r := newSendingRig(t, 60_000_000, 120_000_000)
-	amp := makeFakeInvoice(40_000_000, false) + "xamp"
-	// The caller gives up after a moment; the recipient goes on holding
-	// the payment.
-	reply := r.sendDirect(t, map[string]any{"payment_request": amp, "fee_limit_msat": "400000", "amp": true}, "", 500*time.Millisecond)
-	refused := strings.Contains(reply, "guard:")
-	// The flag is refused on an invoice that is not an AMP invoice too:
-	// LND would ignore it there, and the guard does not rely on that.
-	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(1_000_000, false), "fee_limit_msat": "10000", "amp": true}, "", 2*time.Second); !strings.Contains(reply, "guard: AMP") {
-		t.Errorf("amp on an ordinary invoice: %q", reply)
-	}
-	if !refused {
-		// It was let through. Then at least the window must still hold it.
-		time.Sleep(time.Second)
-		gs, _ := r.svc.GuardStatus(r.ctx)
-		reserved, _ := gs["reserved_msat"].(float64)
-		t.Fatalf("the guard let an AMP payment through; of its 40,400,000 msat in flight, %d msat are still reserved", int64(reserved))
-	}
-	gs, _ := r.svc.GuardStatus(r.ctx)
-	if reserved, _ := gs["reserved_msat"].(float64); reserved != 0 {
-		t.Errorf("a refused payment left %v msat reserved", reserved)
-	}
-	r.grpc.mu.Lock()
-	n := len(r.grpc.payments)
-	r.grpc.mu.Unlock()
-	if n != 0 {
-		t.Errorf("the node started %d payment(s)", n)
-	}
-}
-
 // A payer may send more than an invoice asks. Once it is settled, the
 // identity's apps are told what arrived, which is what its balance counts.
 func TestSettledInvoiceReportsWhatWasPaid(t *testing.T) {
@@ -272,42 +223,6 @@ func TestSettledInvoiceReportsWhatWasPaid(t *testing.T) {
 	}
 }
 
-// sendDirect calls SendPaymentV2 on the node with the spend credential, as a
-// compromised core would: no ledger, no budgets, whatever fields it likes.
-// grpcTimeout, when set, is the caller's own deadline; hangUpAfter is how
-// long the caller waits before it simply goes away. It returns what the
-// node answered, or "" if the caller left first.
-func (r *sendingRig) sendDirect(t *testing.T, body map[string]any, grpcTimeout string, hangUpAfter time.Duration) string {
-	t.Helper()
-	mac, err := os.ReadFile(filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
-	if err != nil {
-		t.Error(err) // not Fatal: some tests send from a second goroutine
-		return ""
-	}
-	ca, _ := os.ReadFile(r.lnd.caFile)
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(ca)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
-	defer client.CloseIdleConnections()
-	body["timeout_seconds"], body["no_inflight_updates"] = 60, true
-	raw, _ := json.Marshal(body)
-	ctx, cancel := context.WithTimeout(r.ctx, hangUpAfter)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", r.lnd.srv.URL+"/v2/router/send", bytes.NewReader(raw))
-	req.Header.Set("Grpc-Metadata-macaroon", hex.EncodeToString(mac))
-	if grpcTimeout != "" {
-		req.Header.Set("Grpc-Timeout", grpcTimeout)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(resp.Body)
-	return buf.String()
-}
-
 // window is what the guard counts against the 24-hour cap: reserved, spent.
 func (r *sendingRig) window() (reserved, spent int64) {
 	gs, _ := r.svc.GuardStatus(r.ctx)
@@ -316,258 +231,136 @@ func (r *sendingRig) window() (reserved, spent int64) {
 	return int64(a), int64(b)
 }
 
-// LND numbers its requests from 1 each time it starts, and the guard files
-// a reservation under the number of the request that made it. A payment
-// still in flight when LND restarts must keep its place in the window when
-// a later request is handed the same number.
-func TestReservationOutlivesAReusedRequestID(t *testing.T) {
+// The guard follows a payment by its invoice's payment hash, and LND files
+// an AMP payment under an id of its own. An AMP invoice is refused by the
+// guard before anything is reserved or sent.
+func TestAnAMPInvoiceIsNotPaid(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e")
 	}
 	r := newSendingRig(t, 60_000_000, 500_000_000)
-	held := func(msat int64) string {
-		inv := makeHoldInvoice(msat)
-		// The caller goes away at once; the recipient holds the payment.
-		r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "0"}, "", 300*time.Millisecond)
-		return strings.Split(inv, "x")[2]
+	if _, err := r.svc.Adjust(r.alice, 50_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
 	}
-	reuse := func(id uint64) { // the next request LND numbers gets this id
-		r.grpc.mu.Lock()
-		r.grpc.nextReq = id - 1
-		r.grpc.mu.Unlock()
+	amp := makeFakeInvoice(40_000_000, false) + "xamp"
+	code, msg := r.call("pay_invoice", map[string]any{"invoice": amp})
+	if code == "" || !strings.Contains(msg, "AMP") {
+		t.Fatalf("an AMP invoice: %s %q, want the guard's refusal", code, msg)
 	}
-	// A payment that failed, for later: request 1.
-	failed := makeFakeInvoice(1_000_000, true)
-	r.sendDirect(t, map[string]any{"payment_request": failed, "fee_limit_msat": "0"}, "", 5*time.Second)
-	first := held(10_000_000) // request 2
-	if reserved, _ := r.window(); reserved != 10_000_000 {
-		t.Fatalf("reserved %d msat after the first payment", reserved)
+	if reserved, spent := r.window(); reserved != 0 || spent != 0 {
+		t.Fatalf("after the refusal the guard counts reserved %d, spent %d", reserved, spent)
 	}
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.Available != 50_000_000 || bal.InFlight != 0 {
+		t.Fatalf("balance after the refusal: %+v", bal)
+	}
+	r.grpc.mu.Lock()
+	sent := len(r.grpc.payments)
+	r.grpc.mu.Unlock()
+	if sent != 0 {
+		t.Fatal("the node was sent a payment")
+	}
+}
 
-	// The number comes round again, on a question about another payment:
-	// TrackPaymentV2 answers with the same kind of message a payment's own
-	// stream carries. That the other payment failed says nothing about
-	// the one reserved under this number.
-	direct, err := lnd.New(r.lnd.srv.URL, r.lnd.caFile, filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
+// A payment to another identity on this node never leaves it, and it is
+// still one of the connection's payments: the connection's per-payment limit
+// and its budget hold it as they hold a payment over Lightning.
+func TestASelfPaymentIsHeldToTheConnectionsLimits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	if _, err := r.svc.Adjust(r.alice, 50_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
+	}
+	bob, err := r.svc.NewIdentity(r.svc.Domains()[0], "bob", "Bob", "", false, 1000, 1_000_000_000, 100, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	reuse(2)
-	if p, err := direct.TrackPayment(r.ctx, strings.Split(failed, "x")[2]); err != nil || p.Status != "FAILED" {
-		t.Fatalf("tracking the failed payment: %+v, %v", p, err)
+	bobConn := &store.Connection{ID: "c-bob", IdentityID: bob.ID, Label: "bob app", ClientPubkey: strings.Repeat("33", 32), Methods: nwc.AllMethods(), CreatedAt: time.Now()}
+	if err := r.svc.Store().PutConnection(bobConn); err != nil {
+		t.Fatal(err)
 	}
-	if reserved, _ := r.window(); reserved != 10_000_000 {
-		t.Fatalf("an answer about another payment released a reservation: %d msat reserved, want 10000000", reserved)
-	}
-
-	// And again, on a new payment, while the guard's registration lasts.
-	reuse(2)
-	second := held(20_000_000)
-	if reserved, _ := r.window(); reserved != 30_000_000 {
-		t.Fatalf("a request with a reused number replaced a reservation: %d msat reserved, want 30000000", reserved)
-	}
-
-	// LND restarts: the registration ends, the count begins again, and the
-	// payments in flight stay in flight.
-	registrations := r.grpc.registrationCount()
-	r.grpc.restart()
-	waitFor(t, "middleware registered again", 15*time.Second, func() bool {
-		return r.grpc.registrationCount() > registrations && r.grpc.registered() == guard.MiddlewareName
-	})
-	third := held(5_000_000)
-	time.Sleep(time.Second) // several rounds of asking LND
-	if reserved, spent := r.window(); reserved != 35_000_000 || spent != 0 {
-		t.Fatalf("after a restart of LND: reserved %d, spent %d msat, want all three payments (35000000) reserved", reserved, spent)
-	}
-
-	// Each ends as LND says: two paid, one failed.
-	r.grpc.release(first, true)
-	r.grpc.release(second, false)
-	r.grpc.release(third, true)
-	waitFor(t, "the window follows LND", 5*time.Second, func() bool {
-		reserved, spent := r.window()
-		return reserved == 0 && spent == 10_001_000+5_001_000
-	})
-}
-
-// A caller's deadline is the one way LND reports an error to the middleware
-// while a payment is in flight. It is not a verdict: the payment stays
-// reserved until LND says how it ended.
-func TestADeadlineLeavesThePaymentReserved(t *testing.T) {
-	if testing.Short() {
-		t.Skip("e2e")
-	}
-	r := newSendingRig(t, 60_000_000, 500_000_000)
-	inv := makeHoldInvoice(40_000_000)
-	r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "400000"}, "200m", 5*time.Second)
-	time.Sleep(time.Second)
-	if reserved, spent := r.window(); reserved != 40_400_000 || spent != 0 {
-		t.Fatalf("after the caller's deadline: reserved %d, spent %d msat, want 40400000 reserved", reserved, spent)
-	}
-	// It can be repeated up to the cap and no further.
-	for i := 0; i < 20; i++ {
-		r.sendDirect(t, map[string]any{"payment_request": makeHoldInvoice(40_000_000), "fee_limit_msat": "400000"}, "100m", 5*time.Second)
-	}
-	if reserved, spent := r.window(); reserved+spent > 500_000_000 || reserved < 480_000_000 {
-		t.Fatalf("held payments with deadlines: reserved %d, spent %d msat of a 500000000 cap", reserved, spent)
-	}
-	r.grpc.release(strings.Split(inv, "x")[2], true)
-	waitFor(t, "the settled payment is counted", 5*time.Second, func() bool {
-		_, spent := r.window()
-		return spent == 40_001_000
-	})
-}
-
-// The guard asks LND about a reservation only once it is old enough for
-// LND to have written its record of the payment. Asked sooner, LND would
-// say it knows of none, which reads as "never started", and the
-// reservation of a payment about to go out would be given back.
-func TestAYoungReservationIsNotAskedAbout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("e2e")
-	}
-	r := newSendingRig(t, 60_000_000, 500_000_000)
-	r.grpc.mu.Lock()
-	r.grpc.recordDelay = 200 * time.Millisecond // two rounds of asking; the guard waits 300 ms
-	r.grpc.mu.Unlock()
-	inv := makeHoldInvoice(40_000_000)
-	r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "400000"}, "", time.Second)
-	time.Sleep(500 * time.Millisecond)
-	if reserved, _ := r.window(); reserved != 40_400_000 {
-		t.Fatalf("reserved %d msat for a payment in flight, want 40400000", reserved)
-	}
-}
-
-// A caller can end the guard's registration with LND, and the guard asks
-// about every reservation the moment it is back. A payment LND has accepted but not yet
-// written down must not be released on LND's "I know of none": the payment
-// goes out a moment later, and would never be counted.
-func TestACarriedOverReservationWaitsForLNDsRecord(t *testing.T) {
-	if testing.Short() {
-		t.Skip("e2e")
-	}
-	// A reservation is trusted to be in LND's records once it is ten
-	// seconds old; here LND takes two and a half to write this one down,
-	// and the guard is back, asking, at once.
-	r := newSendingRigWith(t, 60_000_000, 500_000_000, func(c *guard.Config) { c.LookupAfter = 10 * time.Second })
-	r.grpc.mu.Lock()
-	r.grpc.recordDelay = 2500 * time.Millisecond
-	r.grpc.mu.Unlock()
-	inv := makeHoldInvoice(40_000_000)
-	hash := strings.Split(inv, "x")[2]
-	sent := make(chan struct{})
-	go func() {
-		defer close(sent)
-		r.sendDirect(t, map[string]any{"payment_request": inv, "fee_limit_msat": "400000"}, "", 8*time.Second)
-	}()
-	defer func() { <-sent }()
-	waitFor(t, "the guard reserves the payment", 3*time.Second, func() bool {
-		reserved, _ := r.window()
-		return reserved == 40_400_000
-	})
-	recorded := func() bool {
-		r.grpc.mu.Lock()
-		defer r.grpc.mu.Unlock()
-		return r.grpc.payments[hash] != nil
-	}
-
-	registrations := r.grpc.registrationCount()
-	r.grpc.dropMiddleware()
-	waitFor(t, "middleware registered again", 15*time.Second, func() bool {
-		return r.grpc.registrationCount() > registrations && r.grpc.registered() == guard.MiddlewareName
-	})
-	time.Sleep(500 * time.Millisecond) // the guard has asked, several times
-	if recorded() {
-		t.Fatal("the test is out of step: LND has already recorded the payment")
-	}
-	if reserved, _ := r.window(); reserved != 40_400_000 {
-		t.Fatalf("LND had not yet recorded the payment, and the guard let its reservation go: %d msat reserved", reserved)
-	}
-	waitFor(t, "LND records the payment", 5*time.Second, recorded)
-	time.Sleep(500 * time.Millisecond)
-	if reserved, spent := r.window(); reserved != 40_400_000 || spent != 0 {
-		t.Fatalf("with the payment in flight: reserved %d, spent %d msat", reserved, spent)
-	}
-	// That it succeeded is believed at any age.
-	r.grpc.release(hash, true)
-	waitFor(t, "the settled payment is counted", 5*time.Second, func() bool {
-		reserved, spent := r.window()
-		return reserved == 0 && spent == 40_001_000
-	})
-}
-
-// Between the guard's accepting a payment and LND's writing its record,
-// LND works through the rest of the request. The guard lets through only
-// the fields core sends, so that nothing its caller chooses can stretch
-// that interval.
-func TestGuardLetsThroughOnlyWhatCoreSends(t *testing.T) {
-	if testing.Short() {
-		t.Skip("e2e")
-	}
-	r := newSendingRig(t, 60_000_000, 500_000_000)
-	hop := map[string]any{"node_id": strings.Repeat("02", 33), "chan_id": "1"}
-	manyHops := make([]any, 600)
-	for i := range manyHops {
-		manyHops[i] = hop
-	}
-	for name, c := range map[string]struct {
-		extra map[string]any
-		want  string
-	}{
-		"route hints":      {map[string]any{"route_hints": []any{map[string]any{"hop_hints": []any{hop}}}}, "route_hints"},
-		"max_parts":        {map[string]any{"max_parts": 16}, "max_parts"},
-		"amount in sats":   {map[string]any{"amt": "40000"}, "amt"},
-		"fee limit, sats":  {map[string]any{"fee_limit_sat": "400"}, "fee_limit_sat"},
-		"a custom record":  {map[string]any{"dest_custom_records": map[string]any{"65537": "AA=="}}, "dest_custom_records"},
-		"a large request":  {map[string]any{"route_hints": []any{map[string]any{"hop_hints": manyHops}}}, "larger than any"},
-		"self-payment":     {map[string]any{"allow_self_payment": true}, "allow_self_payment"},
-		"an outgoing chan": {map[string]any{"outgoing_chan_ids": []any{"7"}}, "outgoing_chan_ids"},
-	} {
-		body := map[string]any{"payment_request": makeFakeInvoice(40_000_000, false), "fee_limit_msat": "400000"}
-		for k, v := range c.extra {
-			body[k] = v
+	invoice := func(msat int64) string {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"amount": msat})
+		var mi struct {
+			Result struct {
+				Invoice string `json:"invoice"`
+			} `json:"result"`
 		}
-		if reply := r.sendDirect(t, body, "", 3*time.Second); !strings.Contains(reply, "guard:") || !strings.Contains(reply, c.want) {
-			t.Errorf("%s: %q, want a refusal by the guard naming %q", name, reply, c.want)
+		_ = json.Unmarshal(r.nwc.DispatchForTest(r.ctx, bob, bobConn, "make_invoice", raw), &mi)
+		if mi.Result.Invoice == "" {
+			t.Fatal("bob's invoice was not made")
 		}
+		return mi.Result.Invoice
 	}
-	if reserved, spent := r.window(); reserved != 0 || spent != 0 {
-		t.Errorf("refused requests left reserved %d, spent %d msat", reserved, spent)
+	r.conn.MaxPayMsat, r.conn.BudgetMsat = 500_000, 900_000
+	if err := r.svc.Store().PutConnection(r.conn); err != nil {
+		t.Fatal(err)
 	}
-	// What core sends, and nothing else, goes through.
-	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(40_000_000, false), "fee_limit_msat": "400000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
-		t.Fatalf("a request with only the fields core sends: %q", reply)
+
+	if code, msg := r.call("pay_invoice", map[string]any{"invoice": invoice(500_001)}); code != "QUOTA_EXCEEDED" || !strings.Contains(msg, "per-payment limit") {
+		t.Fatalf("a self-payment over the per-payment limit: %q %s", code, msg)
 	}
-	// The amount, too, which core sends with an invoice that names none.
-	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(0, false), "amt_msat": "20000000", "fee_limit_msat": "200000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
-		t.Fatalf("an amountless invoice with its amount: %q", reply)
+	if code, msg := r.call("pay_invoice", map[string]any{"invoice": invoice(500_000)}); code != "" {
+		t.Fatalf("a self-payment at the per-payment limit: %s %s", code, msg)
+	}
+	if code, msg := r.call("pay_invoice", map[string]any{"invoice": invoice(400_001)}); code != "QUOTA_EXCEEDED" || !strings.Contains(msg, "would exceed this connection's budget (500000 of 900000 msat used)") {
+		t.Fatalf("a self-payment one msat past the budget: %q %s", code, msg)
+	}
+	if code, msg := r.call("pay_invoice", map[string]any{"invoice": invoice(400_000)}); code != "" {
+		t.Fatalf("a self-payment that brings the connection exactly to its budget: %s %s", code, msg)
+	}
+	if bb, _ := r.svc.Balance(bob.ID); bb.Received != 900_000 {
+		t.Errorf("bob received %d msat, want the two payments that were allowed", bb.Received)
+	}
+	if ab, _ := r.svc.Balance(r.alice.ID); ab.Available != 50_000_000-900_000 {
+		t.Errorf("alice has %d msat available, want the opening balance less the two payments", ab.Available)
 	}
 }
 
-// LND hands the middleware every request whole, and takes requests far larger
-// than a gRPC client receives unless told to. A request the guard could not
-// receive would end its stream with LND, and with it the registration, at the
-// caller's will. The guard receives it, refuses it by its rules, and stays.
-func TestAnOversizedRequestDoesNotEndTheRegistration(t *testing.T) {
+// An operator's debit may take a balance below zero: that is how a credit
+// made by mistake is taken back after part of it was spent. The ledger keeps
+// the true figure. An app is told 0, never a negative number, because client
+// libraries read the balance as unsigned and fail on a minus sign; it can
+// send nothing; and what the identity receives next closes the gap first.
+func TestABalanceBelowZeroReadsAsZeroToAnApp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e")
 	}
 	r := newSendingRig(t, 60_000_000, 500_000_000)
-	before := r.grpc.registrationCount()
-	// 51 MiB of bytes, as JSON carries them.
-	big := strings.Repeat("A", 4*(51<<20)/3)
-	reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(1_000_000, false), "fee_limit_msat": "10000", "dest": big}, "", 60*time.Second)
-	if !strings.Contains(reply, "guard:") || !strings.Contains(reply, "larger than any") {
-		if len(reply) > 300 {
-			reply = reply[:300]
-		}
-		t.Errorf("a 51 MiB request: %q, want the guard's refusal for its size", reply)
+	if _, err := r.svc.Adjust(r.alice, 1_000_000, "credited by mistake"); err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
-	if got := r.grpc.registrationCount(); got != before || r.grpc.registered() != guard.MiddlewareName {
-		t.Fatalf("the middleware registered %d time(s) more, and is now %q: the request ended the registration", got-before, r.grpc.registered())
+	if _, err := r.svc.Adjust(r.alice, -3_000_000, "taken back"); err != nil {
+		t.Fatalf("a debit past the balance: %v", err)
 	}
-	if reply := r.sendDirect(t, map[string]any{"payment_request": makeFakeInvoice(1_000_000, false), "fee_limit_msat": "10000"}, "", 3*time.Second); !strings.Contains(reply, "SUCCEEDED") {
-		t.Fatalf("a payment after it: %q", reply)
+	if b, _ := r.svc.Balance(r.alice.ID); b.Available != -2_000_000 {
+		t.Fatalf("the ledger has %d msat available, want -2000000", b.Available)
+	}
+	code, body := r.call("get_balance", map[string]any{})
+	if code != "" || !strings.Contains(body, `"balance":0`) || strings.Contains(body, `"balance":-`) {
+		t.Fatalf("get_balance below zero: %q %s", code, body)
+	}
+	if code, msg := r.call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(1_000, false)}); code != "INSUFFICIENT_BALANCE" {
+		t.Fatalf("a payment from a balance below zero: %q %s", code, msg)
+	}
+	// The debit is in the app's history, so its user can see why.
+	if _, body := r.call("list_transactions", map[string]any{}); !strings.Contains(body, "taken back") {
+		t.Fatalf("the debit is not in the app's history: %s", body)
+	}
+	// A credit smaller than the gap leaves the app at 0; one that passes it
+	// shows what is above zero.
+	if _, err := r.svc.Adjust(r.alice, 1_500_000, ""); err != nil {
+		t.Fatal(err)
+	}
+	if bal := r.result(t, "get_balance", map[string]any{}); bal["balance"] != float64(0) {
+		t.Fatalf("with the gap partly closed, get_balance: %v", bal["balance"])
+	}
+	if _, err := r.svc.Adjust(r.alice, 800_000, ""); err != nil {
+		t.Fatal(err)
+	}
+	if bal := r.result(t, "get_balance", map[string]any{}); bal["balance"] != float64(300_000) {
+		t.Fatalf("with the gap closed, get_balance: %v", bal["balance"])
 	}
 }

@@ -1,6 +1,6 @@
 // Package macaroon adds LND first-party caveats to a baked macaroon. LND's
 // BakeMacaroon RPC only sets permissions; the constraints a credential carries
-// (expiry, IP range, custom caveats) are appended by the holder and verified by
+// (expiry, IP range) are appended by the holder and verified by
 // LND on every request.
 package macaroon
 
@@ -19,7 +19,6 @@ const (
 	TimeBefore = "time-before"
 	IPAddr     = "ipaddr"
 	IPRange    = "iprange"
-	LNDCustom  = "lnd-custom"
 )
 
 // TimeBeforeCaveat expires the credential at t (RFC 3339, as LND expects).
@@ -30,13 +29,6 @@ func TimeBeforeCaveat(t time.Time) string {
 // IPRangeCaveat locks the credential to connections LND sees from cidr.
 func IPRangeCaveat(cidr *net.IPNet) string {
 	return IPRange + " " + cidr.String()
-}
-
-// CustomCaveat builds `lnd-custom <name> <condition>`: LND routes requests
-// carrying it to the RPC middleware registered under name and rejects them
-// outright while no such middleware is connected.
-func CustomCaveat(name, condition string) string {
-	return LNDCustom + " " + name + " " + condition
 }
 
 // AddCaveats decodes a hex macaroon, appends the caveats in order and returns

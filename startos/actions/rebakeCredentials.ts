@@ -2,8 +2,8 @@ import { i18n } from '../i18n'
 import { sdk } from '../sdk'
 
 /**
- * Restarts the service. A guard that starts deletes the two LND root keys its
- * credentials are baked under and bakes new ones, so this both renews and
+ * Restarts the service. A guard that starts deletes the LND root key its
+ * credential is baked under and bakes a new one, so this both renews and
  * revokes: every credential the service held before is dead at LND, and
  * nothing else on the node is touched (LND's own Revoke Macaroons regenerates
  * admin.macaroon for every service). Use after that action, after restoring a

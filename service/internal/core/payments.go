@@ -3,14 +3,17 @@ package core
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/amount"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guardapi"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
@@ -26,15 +29,18 @@ const (
 	DefaultFeeLimitMinMsat = 10_000
 	MaxFeeLimitPPM         = 100_000   // 10 %
 	MaxFeeLimitMinMsat     = 1_000_000 // 1000 sats
-	PaymentTimeoutSecond   = 60
 )
 
-// SendWait is how long PayInvoice waits for LND's verdict before answering
-// the wallet: a little longer than the pathfinding timeout it gives LND. A
-// var so tests can shorten it.
-var SendWait = (PaymentTimeoutSecond + 15) * time.Second
+// How long PayInvoice waits before it tells the wallet that the payment is
+// still in flight is the guard's to say: the guard waits that long for LND's
+// verdict and publishes the figure in its status. defaultSendWait is what
+// core goes by when the status does not say; SendWait, when set, is used
+// instead of either (tests).
+const defaultSendWait = 75 * time.Second
 
-// ErrSendingDisabled is returned while no spend credential exists.
+var SendWait time.Duration
+
+// ErrSendingDisabled is returned while the guard has sending off.
 var ErrSendingDisabled = errors.New("sending is not enabled on this service")
 
 // ErrAmountOutOfRange is returned for an amount no payment can have: more
@@ -75,23 +81,40 @@ func (e *ErrPaymentFailed) Error() string { return "payment failed: " + e.Reason
 
 var spendMu sync.Mutex
 
-// SendingEnabled reports whether a spend credential exists right now.
-func (s *Service) SendingEnabled() bool {
-	st, err := statFile(filepath.Join(s.cfg.CredentialsDir, "spend.macaroon"))
-	return err == nil && st > 0
+// SendingEnabled reports whether the owner has sending authorized, as the
+// guard publishes it beside the credentials. Core holds nothing that can
+// pay; this only decides what it offers to apps and asks of the guard.
+func (s *Service) SendingEnabled() bool { return s.guardPublished().SendingEnabled }
+
+// published is what the guard's status file says about sending.
+type published struct {
+	SendingEnabled bool      `json:"sending_enabled"`
+	PayWaitSeconds int       `json:"pay_wait_seconds"`
+	PaymentsSince  time.Time `json:"payments_since"`
 }
 
-// spendLND returns a client holding the spend credential.
-func (s *Service) spendLND() (*lnd.Client, error) {
-	c, err := lnd.New(s.cfg.LNDRestURL, s.cfg.LNDCAFile, "")
-	if err != nil {
-		return nil, err
+// guardPublished reads it as it is right now; the zero value when it cannot
+// be read.
+func (s *Service) guardPublished() published {
+	var st published
+	raw, err := os.ReadFile(filepath.Join(s.cfg.CredentialsDir, "status.json"))
+	if err != nil || json.Unmarshal(raw, &st) != nil {
+		return published{}
 	}
-	if err := c.LoadMacaroon(filepath.Join(s.cfg.CredentialsDir, "spend.macaroon")); err != nil {
-		return nil, ErrSendingDisabled
+	return st
+}
+
+// sendWait is how long the guard waits for LND's verdict on a payment.
+func (s *Service) sendWait() time.Duration {
+	if SendWait > 0 {
+		return SendWait
 	}
-	c.OnRefused = s.credentialRefused
-	return c, nil
+	// Bounded here as well: a figure core cannot make sense of is not
+	// waited on.
+	if n := s.guardPublished().PayWaitSeconds; n > 0 && n <= 3600 {
+		return time.Duration(n) * time.Second
+	}
+	return defaultSendWait
 }
 
 // MaxMetadata limits the size in bytes of serialized NWC metadata.
@@ -114,7 +137,9 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 	if !s.SendingEnabled() {
 		return nil, ErrSendingDisabled
 	}
-	cli, err := s.spendLND()
+	// Decoding is a pure function of the invoice, and the receive credential
+	// carries it. Core holds nothing that can pay: it asks the guard.
+	cli, err := s.LND()
 	if err != nil {
 		return nil, err
 	}
@@ -194,20 +219,9 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 		spendMu.Unlock()
 		return nil, &ErrInsufficientBalance{Available: bal.Available, Need: total}
 	}
-	if conn.MaxPayMsat > 0 && total > conn.MaxPayMsat {
+	if err := s.withinConnectionLimits(conn, total, " (with fee reserve)"); err != nil {
 		spendMu.Unlock()
-		return nil, &ErrBudget{fmt.Sprintf("payment of %d msat (with fee reserve) exceeds this connection's per-payment limit of %d msat", total, conn.MaxPayMsat)}
-	}
-	if conn.BudgetMsat > 0 {
-		spent, err := s.store.ConnectionSpent(conn.ID, store.PeriodStart(conn.BudgetPeriod, time.Now()))
-		if err != nil {
-			spendMu.Unlock()
-			return nil, err
-		}
-		if sumMsat(spent, total) > conn.BudgetMsat {
-			spendMu.Unlock()
-			return nil, &ErrBudget{fmt.Sprintf("payment of %d msat would exceed this connection's budget (%d of %d msat used)", total, spent, conn.BudgetMsat)}
-		}
+		return nil, err
 	}
 	p := &store.Payment{
 		PaymentHash:  pr.PaymentHash,
@@ -228,51 +242,34 @@ func (s *Service) PayInvoice(ctx context.Context, id *store.Identity, conn *stor
 	}
 	spendMu.Unlock()
 
-	req := lnd.SendPaymentRequest{PaymentRequest: bolt11, FeeLimitMsat: lnd.Int64(feeLimit), TimeoutSeconds: PaymentTimeoutSecond, NoInflightUpd: true}
+	req := guardPay{Invoice: bolt11, FeeLimitMsat: feeLimit}
 	if int64(pr.NumMsat) == 0 {
-		req.AmtMsat = lnd.Int64(amount)
+		req.AmtMsat = amount
 	}
-	// The row is pending and holds the balance from here on. The send runs
-	// on its own clock: the caller going away (a wallet disconnecting, the
-	// NWC subscription restarting) must not cut it short, and nothing about
-	// the caller decides how the payment is booked.
+	// The row is pending and holds the balance from here on. The payment
+	// runs on the guard's clock: the caller going away (a wallet
+	// disconnecting, the NWC subscription restarting) must not cut the wait
+	// short, and nothing about the caller decides how the payment is booked.
 	s.markSending(p.PaymentHash, true)
 	defer s.markSending(p.PaymentHash, false)
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), SendWait)
+	wait := s.sendWait() + GuardSlack
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
-	res, err := cli.SendPaymentV2(pctx, req)
-
-	var refused *lnd.Error
-	switch {
-	case err == nil && res.Status == "SUCCEEDED":
-		s.settlePayment(p, res)
-		return p, nil
-	case err == nil:
-		// LND's own terminal verdict.
-		s.failPayment(p, res.FailureReason)
-		return p, &ErrPaymentFailed{Reason: res.FailureReason}
-	case errors.As(err, &refused) && strings.Contains(refused.Message, "guard:"):
-		// The guard refuses at the request intercept, before LND's handler
-		// runs: nothing was started. (It never rejects a response.)
-		s.failPayment(p, guardReason(err))
-		return p, &ErrPaymentFailed{Reason: guardReason(err)}
-	case errors.As(err, &refused) && lnd.IsPermissionDenied(err):
-		// The macaroon itself was refused: also before anything started.
-		s.failPayment(p, err.Error())
-		return p, ErrSendingDisabled
+	var res guardPayment
+	if err := s.guard.CallWithin(pctx, wait, "pay", req, &res); err != nil {
+		// The guard did not answer. It may have taken the request all the
+		// same, so nothing is assumed: the payment stays pending and the
+		// guard's own record of it decides (ReconcilePayments).
+		s.log.Warn("the guard did not answer a payment request; it stays pending", "hash", p.PaymentHash, "err", err)
+		return p, ErrPaymentPending
 	}
-	// Anything else — a timeout, a dropped connection, an error LND raised
-	// without saying how the payment ended — is not a failure. The payment
-	// may be in flight (a hold invoice is the adversarial case: the
-	// recipient accepts the HTLC, waits for us to give up, then settles).
-	// Only LND's record of the payment can release the balance.
-	s.log.Warn("payment outcome unknown; asking LND", "hash", p.PaymentHash, "err", err)
-	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer rcancel()
-	switch s.resolvePayment(rctx, cli, p, err) {
+	switch s.applyGuardVerdict(p, res) {
 	case store.PaymentSettled:
 		return p, nil
 	case store.PaymentFailed:
+		if res.Status == guardapi.PayRefused && strings.Contains(res.Reason, "sending is disabled") {
+			return p, ErrSendingDisabled
+		}
 		return p, &ErrPaymentFailed{Reason: p.FailureReason}
 	default:
 		return p, ErrPaymentPending
@@ -304,9 +301,17 @@ func (s *Service) isSending(hash string) bool {
 
 func (s *Service) settlePayment(p *store.Payment, res *lnd.Payment) {
 	p.State = store.PaymentSettled
-	p.FeeMsat = int64(res.FeeMsat)
-	if int64(res.ValueMsat) > 0 {
-		p.AmountMsat = int64(res.ValueMsat)
+	// What is booked is bounded by what the row was holding: a payment made
+	// for it cannot have cost more than its amount and its fee limit, so a
+	// result that says otherwise is not taken at its word.
+	fee, value := int64(res.FeeMsat), int64(res.ValueMsat)
+	if fee < 0 || fee > p.FeeLimitMsat || value < 0 || value > p.AmountMsat {
+		s.log.Warn("a payment's result is outside what was asked for; it is booked within it", "hash", p.PaymentHash,
+			"value_msat", value, "amount_msat", p.AmountMsat, "fee_msat", fee, "fee_limit_msat", p.FeeLimitMsat)
+	}
+	p.FeeMsat = min(max(fee, 0), max(p.FeeLimitMsat, 0))
+	if value > 0 && value < p.AmountMsat {
+		p.AmountMsat = value
 	}
 	p.FailureReason = ""
 	p.SettledAt = time.Now().UTC()
@@ -330,46 +335,119 @@ func (s *Service) failPayment(p *store.Payment, reason string) {
 	s.log.Warn("payment failed", "hash", p.PaymentHash, "reason", reason)
 }
 
-// resolvePayment books a pending payment from LND's own record of it and
-// returns the resulting state. The rule is one-sided on purpose: the row
-// leaves "pending" only on a definite answer. LND never started it, or says
-// it failed: the balance is released. LND says it succeeded: it is settled.
-// In flight, or LND cannot be asked: it stays pending and keeps holding the
-// balance, for as long as that takes.
-func (s *Service) resolvePayment(ctx context.Context, cli *lnd.Client, p *store.Payment, cause error) string {
-	tp, err := cli.TrackPayment(ctx, p.PaymentHash)
-	switch {
-	case errors.Is(err, lnd.ErrPaymentNotFound):
-		reason := "the node never started this payment"
-		if cause != nil {
-			reason = guardReason(cause)
+// GuardSlack is how much longer core waits for the guard's answer to a
+// payment request than the guard waits for LND's verdict. A var so tests
+// can shorten it.
+var GuardSlack = 15 * time.Second
+
+// UnknownAfter is how old a pending payment must be before "the guard has no
+// record of it" is taken to mean that the guard never took the request. A
+// request the guard had not yet read when core stopped waiting could still
+// be read and acted on a moment later.
+var UnknownAfter = 2 * time.Minute
+
+// guardPay and guardPayment are the guard's `pay` request and its answer
+// (guardapi.PayRequest, guardapi.PayResult).
+type guardPay = guardapi.PayRequest
+type guardPayment = guardapi.PayResult
+
+// applyGuardVerdict books what the guard says of a payment and returns the
+// row's state. Only the guard's word moves a payment out of "pending":
+// succeeded settles it, failed or refused gives the balance back, in flight
+// changes nothing.
+//
+// "Unknown" means the guard has no record of the payment. Of a payment
+// begun since the guard's record began, that says it was never made, and it
+// is believed once the row is UnknownAfter old. Of an older one it says
+// nothing: a version before 0.2.0:0 may have let it through, and it may be
+// in flight on the node now. Such a payment stays pending, with its amount
+// held, until the operator has the guard look at the node's record of it
+// (the Release Payment action); the guard then has an answer.
+func (s *Service) applyGuardVerdict(p *store.Payment, res guardPayment) string {
+	switch res.Status {
+	case guardapi.PaySucceeded:
+		s.settlePayment(p, &lnd.Payment{PaymentHash: p.PaymentHash, PaymentPreimage: res.Preimage, ValueMsat: lnd.Int64(res.ValueMsat), FeeMsat: lnd.Int64(res.FeeMsat), Status: "SUCCEEDED"})
+	case guardapi.PayFailed, guardapi.PayRefused:
+		reason := res.Reason
+		if reason == "" {
+			reason = "the payment failed"
 		}
 		s.failPayment(p, reason)
-	case err != nil:
-		s.log.Warn("payment still unresolved: LND could not be asked", "hash", p.PaymentHash, "err", err)
-	case int64(tp.CreationTimeNs) > 0 && time.Unix(0, int64(tp.CreationTimeNs)).Before(p.CreatedAt.Add(-5*time.Second)):
-		// LND's payment for this hash is older than our attempt: the node
-		// paid (or is paying) this invoice by other means, and refused ours.
-		// It is not this identity's payment and must not be debited to it.
-		s.failPayment(p, "this node already paid, or is paying, this invoice outside this service")
-	case tp.Status == "SUCCEEDED":
-		s.settlePayment(p, tp)
-	case tp.Status == "FAILED":
-		s.failPayment(p, tp.FailureReason)
+	case guardapi.PayUnknown:
+		if !s.guardRemembers(p, res.RecordSince) {
+			s.sendingMu.Lock()
+			said := s.awaiting[p.PaymentHash]
+			if s.awaiting == nil {
+				s.awaiting = map[string]bool{}
+			}
+			s.awaiting[p.PaymentHash] = true
+			s.sendingMu.Unlock()
+			if !said {
+				s.log.Warn("a pending payment is older than the guard's record of payments; it stays pending until the operator settles it with the Release Payment action", "hash", p.PaymentHash, "created_at", p.CreatedAt)
+			}
+			break
+		}
+		if time.Since(p.CreatedAt) >= UnknownAfter {
+			s.failPayment(p, "the guard has no record of this payment; it was never started")
+		}
+	case guardapi.PayUnresolved:
+		// The guard held the payment and cannot say how it ended. It stays
+		// pending, with its amount held, until the operator settles it.
+		s.sendingMu.Lock()
+		said := s.awaiting[p.PaymentHash]
+		if s.awaiting == nil {
+			s.awaiting = map[string]bool{}
+		}
+		s.awaiting[p.PaymentHash] = true
+		s.sendingMu.Unlock()
+		if !said {
+			s.log.Warn("the guard cannot say how a payment ended: the node has no record of it; it stays pending until the operator settles it with the Release Payment action", "hash", p.PaymentHash, "created_at", p.CreatedAt)
+		}
 	default:
-		s.log.Info("payment still in flight", "hash", p.PaymentHash, "status", tp.Status)
+		s.log.Info("payment still in flight", "hash", p.PaymentHash)
 	}
 	return p.State
 }
 
-// guardReason strips LND's gRPC framing from a middleware rejection so the
-// NWC client sees the guard's sentence.
-func guardReason(err error) string {
-	msg := err.Error()
-	if i := strings.Index(msg, "guard:"); i >= 0 {
-		return strings.TrimSpace(msg[i:])
+// guardRemembers reports whether p was begun after the guard's record of
+// the payments it made begins, so that the guard's having no record of it
+// means something. The guard says where its record begins with every
+// "unknown" (since); without one, what it last published is used. Where it
+// says nothing, nothing is assumed.
+func (s *Service) guardRemembers(p *store.Payment, since *time.Time) bool {
+	if since == nil {
+		published := s.guardPublished().PaymentsSince
+		since = &published
 	}
-	return msg
+	return !since.IsZero() && p.CreatedAt.After(*since)
+}
+
+// PaymentsAwaitingOperator are the pending payments the guard cannot answer
+// for: older than its record, and not among those it is following (inFlight,
+// the hashes in its status). Each holds its amount until the operator has
+// the guard look at the node's record of it.
+func (s *Service) PaymentsAwaitingOperator(inFlight map[string]bool) []*store.Payment {
+	pend, err := s.store.PendingPayments()
+	if err != nil {
+		return nil
+	}
+	var out []*store.Payment
+	for _, p := range pend {
+		if !p.Internal && !s.isSending(p.PaymentHash) && !inFlight[p.PaymentHash] && !s.guardRemembers(p, nil) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// resolvePayment asks the guard how a pending payment ended.
+func (s *Service) resolvePayment(ctx context.Context, p *store.Payment) string {
+	var res guardPayment
+	if err := s.guard.Call(ctx, "payment", map[string]string{"payment_hash": p.PaymentHash}, &res); err != nil {
+		s.log.Warn("payment still unresolved: the guard could not be asked", "hash", p.PaymentHash, "err", err)
+		return p.State
+	}
+	return s.applyGuardVerdict(p, res)
 }
 
 // ReconcileInterval is how often pending payments are checked against LND.
@@ -394,18 +472,12 @@ func (s *Service) ReconcilePayments(ctx context.Context) {
 	}
 }
 
-// ReconcilePaymentsOnce makes one pass over the pending payments. It needs
-// the spend credential (TrackPaymentV2 is one of its three methods); while
-// sending is disabled nothing can be looked up and pending rows simply keep
-// holding their balance.
+// ReconcilePaymentsOnce makes one pass over the pending payments, asking the
+// guard about each. It needs no credential, so a payment in flight when
+// sending is disabled is still followed to its end.
 func (s *Service) ReconcilePaymentsOnce(ctx context.Context) {
 	pend, err := s.store.PendingPayments()
 	if err != nil || len(pend) == 0 {
-		return
-	}
-	cli, err := s.spendLND()
-	if err != nil {
-		s.log.Warn("pending payments cannot be resolved while sending is disabled; their balance stays held", "count", len(pend))
 		return
 	}
 	for _, p := range pend {
@@ -413,7 +485,7 @@ func (s *Service) ReconcilePaymentsOnce(ctx context.Context) {
 			continue // a live PayInvoice owns this row
 		}
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		state := s.resolvePayment(rctx, cli, p, nil)
+		state := s.resolvePayment(rctx, p)
 		cancel()
 		if state == store.PaymentSettled && s.nwc != nil {
 			s.nwc.PaymentSettled(p)
@@ -442,10 +514,32 @@ func (s *Service) Balance(identityID string) (store.Balance, error) {
 // and the amount of a payment.
 const MaxLedgerMsat = amount.SupplyMsat
 
-// sumMsat is amount.Add, which adds two amounts without wrapping, under a
-// name the functions here can use: PayInvoice and payInternal each have a
-// variable called amount, which hides the package inside them.
-func sumMsat(a, b int64) int64 { return amount.Add(a, b) }
+// withinConnectionLimits checks what a payment would cost against the limits
+// the owner gave the connection: the most it may pay at once, and its budget
+// for the period. A payment over Lightning and a self-payment are held to
+// the same two, by this one check; cost is what each holds against them (the
+// amount with its fee reserve, or the amount alone), and note says which in
+// the refusal. The caller holds spendMu.
+//
+// The budget is compared as "spent > budget - cost", which cannot wrap:
+// a budget is not negative and a cost is positive. What has been spent is a
+// sum over stored rows and can be any number, the top of int64 included.
+func (s *Service) withinConnectionLimits(conn *store.Connection, cost int64, note string) error {
+	if conn.MaxPayMsat > 0 && cost > conn.MaxPayMsat {
+		return &ErrBudget{fmt.Sprintf("payment of %d msat%s exceeds this connection's per-payment limit of %d msat", cost, note, conn.MaxPayMsat)}
+	}
+	if conn.BudgetMsat <= 0 {
+		return nil
+	}
+	spent, err := s.store.ConnectionSpent(conn.ID, store.PeriodStart(conn.BudgetPeriod, time.Now()))
+	if err != nil {
+		return err
+	}
+	if spent > conn.BudgetMsat-cost {
+		return &ErrBudget{fmt.Sprintf("payment of %d msat would exceed this connection's budget (%d of %d msat used)", cost, spent, conn.BudgetMsat)}
+	}
+	return nil
+}
 
 // Adjust credits or debits an identity's balance without moving funds on LND.
 // It serializes with payment balance checks. A representable legacy
@@ -541,20 +635,9 @@ func (s *Service) payInternal(ctx context.Context, id *store.Identity, conn *sto
 		spendMu.Unlock()
 		return nil, &ErrInsufficientBalance{Available: bal.Available, Need: amount}
 	}
-	if conn.MaxPayMsat > 0 && amount > conn.MaxPayMsat {
+	if err := s.withinConnectionLimits(conn, amount, ""); err != nil {
 		spendMu.Unlock()
-		return nil, &ErrBudget{fmt.Sprintf("payment of %d msat exceeds this connection's per-payment limit of %d msat", amount, conn.MaxPayMsat)}
-	}
-	if conn.BudgetMsat > 0 {
-		spent, err := s.store.ConnectionSpent(conn.ID, store.PeriodStart(conn.BudgetPeriod, time.Now()))
-		if err != nil {
-			spendMu.Unlock()
-			return nil, err
-		}
-		if sumMsat(spent, amount) > conn.BudgetMsat {
-			spendMu.Unlock()
-			return nil, &ErrBudget{fmt.Sprintf("payment of %d msat would exceed this connection's budget (%d of %d msat used)", amount, spent, conn.BudgetMsat)}
-		}
+		return nil, err
 	}
 	if existing, err := s.store.GetPayment(pr.PaymentHash); err == nil && existing.State != store.PaymentFailed {
 		spendMu.Unlock()

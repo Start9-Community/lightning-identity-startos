@@ -34,6 +34,7 @@
 {{range .List}}<tr><td>{{if .Peer}}{{.Peer}} <span class="mono mut">{{short .Pubkey}}</span>{{else}}<span class="mono">{{short .Pubkey}}</span>{{end}}{{if .Unannounced}} <span class="mut">(unannounced)</span>{{end}}</td>
 <td>{{if .Active}}<span class="ok">online</span>{{else}}<span class="bad">offline</span>{{end}}</td>
 <td>{{msat .CanSendMsat}}</td><td>{{msat .CanReceiveMsat}}</td></tr>{{end}}</table>
+{{if lt (len .List) .Channels}}<p class="mut">The first {{len .List}} of {{.Channels}} channels are listed. The totals above count them all.</p>{{end}}
 {{end}}{{end}}
 </div>
 <div class="card"><h2>Sending</h2>

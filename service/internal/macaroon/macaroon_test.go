@@ -17,7 +17,7 @@ func TestAddCaveats(t *testing.T) {
 	raw, _ := m.MarshalBinary()
 	_, cidr, _ := net.ParseCIDR("10.0.3.0/24")
 	exp := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
-	out, err := AddCaveats(hex.EncodeToString(raw), TimeBeforeCaveat(exp), IPRangeCaveat(cidr), CustomCaveat("guard", "nonce"))
+	out, err := AddCaveats(hex.EncodeToString(raw), TimeBeforeCaveat(exp), IPRangeCaveat(cidr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,8 +25,8 @@ func TestAddCaveats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"time-before 2030-01-02T03:04:05Z", "iprange 10.0.3.0/24", "lnd-custom guard nonce"}
-	if len(cs) != 3 {
+	want := []string{"time-before 2030-01-02T03:04:05Z", "iprange 10.0.3.0/24"}
+	if len(cs) != 2 {
 		t.Fatalf("got %v", cs)
 	}
 	for i := range want {

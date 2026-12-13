@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { readGuardStatus } from '../credentials'
 import { i18n } from '../i18n'
 import { sdk } from '../sdk'
 
@@ -12,15 +13,18 @@ const { InputSpec, Value } = sdk
  * directory only the guard subcontainer mounts, so nothing reachable over
  * HTTP can forge it. Lowering caps and disabling are one click in the Admin
  * UI (the safe direction is free). The guard consumes the file within
- * seconds, bakes a spend credential bound to a fresh nonce, and reports the
- * caps it enforces.
+ * seconds and reports the caps it enforces. Nothing is baked: the guard makes
+ * every payment itself, and this decides whether and how much. Two limits of
+ * the guard's own travel with the caps, for an operator who wants them other
+ * than they are: how many payments it follows at once, and how long a caller
+ * waits for one.
  */
 export const authorizeSending = sdk.Action.withInput(
   'authorize-sending',
   async () => ({
     name: i18n('Authorize Sending'),
     description: i18n(
-      'Enable Nostr Wallet Connect payments from your node, with hard caps the guard enforces inside LND, or change those caps. Disabling and lowering can also be done in the Admin UI; enabling and raising only here.',
+      'Enable Nostr Wallet Connect payments from your node, with hard caps the guard enforces on every payment it makes, or change those caps. Disabling and lowering can also be done in the Admin UI; enabling and raising only here.',
     ),
     warning: i18n(
       'While sending is enabled, apps paired over NWC with the pay_invoice permission can spend from your node up to these caps.',
@@ -33,7 +37,7 @@ export const authorizeSending = sdk.Action.withInput(
     enabled: Value.toggle({
       name: i18n('Sending enabled'),
       description: i18n(
-        'Off refuses every payment and removes the spend credential.',
+        'Off refuses every new payment. Payments already in flight run to their end.',
       ),
       default: true,
       warning: null,
@@ -68,8 +72,61 @@ export const authorizeSending = sdk.Action.withInput(
       placeholder: null,
       warning: null,
     }),
+    maxPaymentsInFlight: Value.number({
+      name: i18n('Payments in flight at once'),
+      description: i18n(
+        'How many payments the guard follows at once before it refuses another. What can be out at once is bounded by the 24-hour maximum whatever this is. Leave empty for the default, 32.',
+      ),
+      required: false,
+      default: 32,
+      min: 1,
+      max: 128,
+      integer: true,
+      step: null,
+      units: null,
+      placeholder: null,
+      warning: null,
+    }),
+    payWaitSeconds: Value.number({
+      name: i18n('Wait for a payment (seconds)'),
+      description: i18n(
+        'How long a wallet waits for a payment before it is told that the payment is still in flight. The payment goes on either way. Leave empty for the default, 75.',
+      ),
+      required: false,
+      default: 75,
+      min: 5,
+      max: 300,
+      integer: true,
+      step: null,
+      units: 'seconds',
+      placeholder: null,
+      warning: null,
+    }),
   }),
-  async () => null,
+  // The form opens on what is in force, where the guard's status says: an
+  // operator changing one figure should not have to remember the others, and
+  // a cap lowered in the Admin UI should not go back up unnoticed.
+  async () => {
+    const status = await readGuardStatus()
+    const whole = (v: unknown, min: number, max: number) =>
+      typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max
+        ? v
+        : undefined
+    const sats = (v: unknown, max: number) =>
+      typeof v === 'number' && v >= 1000
+        ? whole(Math.floor(v / 1000), 1, max)
+        : undefined
+    const inForce = {
+      maxPaymentSat: sats(status?.max_payment_msat, 100000000),
+      max24hSat: sats(status?.max_24h_msat, 1000000000),
+      maxPaymentsInFlight: whole(status?.max_payments_in_flight, 1, 128),
+      payWaitSeconds: whole(status?.pay_wait_seconds, 5, 300),
+    }
+    // Only what is known: a figure left out keeps the form's default.
+    return Object.fromEntries(
+      Object.entries(inForce).filter(([, v]) => v !== undefined),
+    )
+  },
   async ({ input }) => {
     const maxPaymentMsat = Math.round(input.maxPaymentSat) * 1000
     const max24hMsat = Math.round(input.max24hSat) * 1000
@@ -86,6 +143,13 @@ export const authorizeSending = sdk.Action.withInput(
       enabled: input.enabled,
       max_payment_msat: maxPaymentMsat,
       max_24h_msat: max24hMsat,
+      // Left out when empty: the guard then uses its defaults.
+      ...(input.maxPaymentsInFlight != null && {
+        max_payments_in_flight: Math.round(input.maxPaymentsInFlight),
+      }),
+      ...(input.payWaitSeconds != null && {
+        pay_wait_seconds: Math.round(input.payWaitSeconds),
+      }),
     }
     const file = sdk.volumes.main.subpath('./guard/authorization.json')
     await mkdir(dirname(file), { recursive: true })
@@ -97,10 +161,10 @@ export const authorizeSending = sdk.Action.withInput(
         : i18n('Sending disabled'),
       message: input.enabled
         ? i18n(
-            'The guard applies this within a few seconds and bakes the spend credential once its middleware is registered with LND. The Admin UI dashboard shows the caps in force.',
+            'The guard applies this within a few seconds. The Admin UI dashboard shows the caps in force.',
           )
         : i18n(
-            'The guard removes the spend credential within a few seconds and revokes it at LND.',
+            'The guard applies this within a few seconds and starts no more payments. Payments already in flight run to their end.',
           ),
       result: null,
     }

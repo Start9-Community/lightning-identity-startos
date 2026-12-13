@@ -2,8 +2,10 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +210,47 @@ func TestSealerAndReseal(t *testing.T) {
 	}
 }
 
+// Settled invoices credited less than they asked for are found whatever
+// their age and however many others there are; one with no record of what
+// was paid, one overpaid and one of another identity are not among them.
+func TestInvoicesSettledShort(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old := time.Now().Add(-90 * 24 * time.Hour)
+	put := func(hash, ident string, amount, paid int64, state string, at time.Time) {
+		t.Helper()
+		if err := s.PutInvoice(&Invoice{PaymentHash: hash, IdentityID: ident, AmountMsat: amount, AmtPaidMsat: paid, State: state, CreatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("short-old", "a", 21_000_000, 1, InvoiceSettled, old)
+	for i := 0; i < 60; i++ {
+		put(fmt.Sprintf("ok-%02d", i), "a", 1_000, 1_000, InvoiceSettled, old.Add(time.Duration(i+1)*time.Hour))
+	}
+	put("short-new", "a", 2_000, 1_999, InvoiceSettled, time.Now())
+	put("over", "a", 5_000, 6_000, InvoiceSettled, time.Now())
+	put("unrecorded", "a", 5_000, 0, InvoiceSettled, time.Now())
+	put("open", "a", 5_000, 0, InvoiceOpen, time.Now())
+	put("other", "b", 5_000, 1, InvoiceSettled, time.Now())
+	got, err := s.InvoicesSettledShort("a", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, inv := range got {
+		found[inv.PaymentHash] = true
+	}
+	if len(got) != 2 || !found["short-old"] || !found["short-new"] {
+		t.Fatalf("found %v, want short-old and short-new", found)
+	}
+	if got, _ := s.InvoicesSettledShort("b", 100); len(got) != 1 || got[0].PaymentHash != "other" {
+		t.Fatalf("identity b: %v", got)
+	}
+}
+
 // A row with an amount no payment can have must count as far too much,
 // never as less than nothing: these sums are what a payment is checked
 // against. They wrapped, and a pending row of that kind made an identity's
@@ -243,6 +286,45 @@ func TestBalanceSumsDoNotWrap(t *testing.T) {
 	}
 	if spent, err := s.ConnectionSpent("c", time.Time{}); err != nil || spent != huge {
 		t.Fatalf("connection spent %d (%v), want it to stop at the largest int64", spent, err)
+	}
+}
+
+// A balance that fits is the true balance, whatever its parts come to on the
+// way. Adjustments an early version stored can pass the ends of int64 in
+// either direction and cancel; a large credit can sit beside a large spend.
+// Summed a step at a time and stopped at the ends, the first of these read
+// as almost the largest number there is, and the second lost its credit.
+func TestBalanceIsExactWhereItFits(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	const huge = int64(math.MaxInt64)
+	for n, order := range [][]int64{{-huge, -huge, huge, huge}, {huge, huge, -huge, -huge}, {huge, -huge, -huge, huge}} {
+		id := "adj" + strconv.Itoa(n)
+		for i, v := range order {
+			if err := s.PutAdjustment(&Adjustment{ID: id + strconv.Itoa(i), IdentityID: id, AmountMsat: v, CreatedAt: now.Add(time.Duration(i) * time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if b, err := s.IdentityBalance(id); err != nil || b.Adjusted != 0 || b.Available != 0 {
+			t.Fatalf("adjustments %v come to nothing; balance %+v (%v)", order, b, err)
+		}
+	}
+	// Received and spent the largest int64, and credited 1,000 msat.
+	if err := s.PutInvoice(&Invoice{PaymentHash: "big", IdentityID: "b", AmountMsat: huge, AmtPaidMsat: huge, State: InvoiceSettled, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutAdjustment(&Adjustment{ID: "credit", IdentityID: "b", AmountMsat: 1000, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPayment(&Payment{PaymentHash: "spent", IdentityID: "b", ConnectionID: "c", AmountMsat: huge - 10, FeeMsat: 10, State: PaymentSettled, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.IdentityBalance("b"); err != nil || b.Available != 1000 || b.Received != huge || b.Sent != huge {
+		t.Fatalf("balance %+v (%v), want 1000 msat available", b, err)
 	}
 }
 

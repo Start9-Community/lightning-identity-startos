@@ -21,9 +21,20 @@ import (
 	"time"
 )
 
-// MaxFrame bounds a single message. Every request this service carries is a
-// few KiB at most; the cap is what turns a hostile peer into a closed socket.
-const MaxFrame = 8 << 10
+// MaxFrame bounds a request. Every request this service carries is a few KiB
+// at most; the cap is what turns a hostile peer into a closed socket.
+//
+// MaxResponse bounds an answer. On both sockets the server is the side whose
+// word is taken and the client the side being contained (the guard serves
+// core, core serves edge), so an answer may be larger than anything a client
+// is allowed to send. It has to be: the guard's status lists the node's
+// channels and the payments in flight, and with some forty channels that
+// passed 8 KiB. The answer could not be written, the connection was closed,
+// and every other call waiting on it went unanswered with it.
+const (
+	MaxFrame    = 8 << 10
+	MaxResponse = 1 << 20
+)
 
 // Request is one call from a client.
 type Request struct {
@@ -43,13 +54,17 @@ type Response struct {
 // Handler serves one request; returning an error yields an error Response.
 type Handler func(ctx context.Context, req Request) (any, error)
 
-func writeFrame(w io.Writer, v any) error {
+// errFrameTooLarge is writeFrame refusing a message before any of it is
+// written: the connection is as it was.
+var errFrameTooLarge = errors.New("ipc: message too large")
+
+func writeFrame(w io.Writer, v any, limit int) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	if len(b) > MaxFrame {
-		return fmt.Errorf("ipc: frame of %d bytes exceeds %d", len(b), MaxFrame)
+	if len(b) > limit {
+		return fmt.Errorf("%w: %d bytes, limit %d", errFrameTooLarge, len(b), limit)
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(b)))
@@ -60,13 +75,13 @@ func writeFrame(w io.Writer, v any) error {
 	return err
 }
 
-func readFrame(r *bufio.Reader, v any) error {
+func readFrame(r *bufio.Reader, v any, limit int) error {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > MaxFrame {
+	if n == 0 || n > uint32(limit) {
 		return fmt.Errorf("ipc: bad frame length %d", n)
 	}
 	buf := make([]byte, n)
@@ -90,6 +105,10 @@ type Server struct {
 	Handler     Handler
 	MaxInFlight int
 	Timeout     time.Duration
+	// TimeoutFor, if set, gives a request type a time limit of its own; it
+	// returns zero for a type that has the usual one. IdleTimeout has to be
+	// set to at least twice the longest.
+	TimeoutFor func(reqType string) time.Duration
 	// MaxConns is how many connections are served at once (default 64). One
 	// more is closed as soon as it is accepted. The clients of this package
 	// hold one each.
@@ -242,7 +261,7 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		// connection is closed: one that sends nothing, or a frame it never
 		// finishes, holds its place no longer than that.
 		_ = c.SetReadDeadline(time.Now().Add(s.IdleTimeout))
-		if err := readFrame(r, &req); err != nil {
+		if err := readFrame(r, &req, MaxFrame); err != nil {
 			return
 		}
 		if atomic.AddInt32(&inflight, 1) > int32(s.MaxInFlight) {
@@ -251,7 +270,13 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		}
 		go func(req Request) {
 			defer atomic.AddInt32(&inflight, -1)
-			rctx, cancel := context.WithTimeout(ctx, s.Timeout)
+			limit := s.Timeout
+			if s.TimeoutFor != nil {
+				if d := s.TimeoutFor(req.Type); d > 0 {
+					limit = d
+				}
+			}
+			rctx, cancel := context.WithTimeout(ctx, limit)
 			defer cancel()
 			res := Response{ID: req.ID}
 			out, err := s.Handler(rctx, req)
@@ -269,7 +294,14 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			wmu.Lock()
 			defer wmu.Unlock()
 			_ = c.SetWriteDeadline(time.Now().Add(s.Timeout))
-			if err := writeFrame(c, res); err != nil {
+			err = writeFrame(c, res, MaxResponse)
+			if errors.Is(err, errFrameTooLarge) {
+				// Nothing was written. The caller is told, and the
+				// connection, with whatever else is waiting on it, stays.
+				s.Log.Error("ipc: an answer is too large to send", "socket", s.Path, "type", req.Type, "err", err)
+				err = writeFrame(c, Response{ID: req.ID, Error: "the answer is too large to send"}, MaxResponse)
+			}
+			if err != nil {
 				c.Close()
 			}
 		}(req)
@@ -296,8 +328,17 @@ type Client struct {
 
 // Call sends one request and waits for its answer, reconnecting as needed.
 func (c *Client) Call(ctx context.Context, typ string, params any, out any) error {
+	return c.CallWithin(ctx, 0, typ, params, out)
+}
+
+// CallWithin is Call with a time limit of its own for the answer, for a
+// request the server takes longer over than the rest. Zero means Timeout.
+func (c *Client) CallWithin(ctx context.Context, wait time.Duration, typ string, params any, out any) error {
 	if c.Timeout <= 0 {
 		c.Timeout = 5 * time.Second
+	}
+	if wait <= 0 {
+		wait = c.Timeout
 	}
 	var p json.RawMessage
 	if params != nil {
@@ -311,7 +352,7 @@ func (c *Client) Call(ctx context.Context, typ string, params any, out any) erro
 	if err != nil {
 		return err
 	}
-	timer := time.NewTimer(c.Timeout)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case res, ok := <-ch:
@@ -366,9 +407,13 @@ func (c *Client) send(req Request) (chan Response, uint64, error) {
 	ch := make(chan Response, 1)
 	c.pending[req.ID] = ch
 	_ = c.conn.SetWriteDeadline(time.Now().Add(c.Timeout))
-	if err := writeFrame(c.conn, req); err != nil {
+	if err := writeFrame(c.conn, req, MaxFrame); err != nil {
 		delete(c.pending, req.ID)
-		c.closeLocked()
+		// A request too large to send was not sent: it fails by itself,
+		// and the calls waiting on this connection go on waiting.
+		if !errors.Is(err, errFrameTooLarge) {
+			c.closeLocked()
+		}
 		return nil, 0, err
 	}
 	return ch, req.ID, nil
@@ -394,7 +439,7 @@ func (c *Client) closeLocked() {
 func (c *Client) readLoop(conn net.Conn, r *bufio.Reader) {
 	for {
 		var res Response
-		if err := readFrame(r, &res); err != nil {
+		if err := readFrame(r, &res, MaxResponse); err != nil {
 			c.mu.Lock()
 			if c.conn == conn {
 				c.closeLocked()

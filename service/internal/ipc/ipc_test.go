@@ -73,6 +73,71 @@ func TestFrameCap(t *testing.T) {
 	}
 }
 
+// A message too large to send fails by itself. The connection carries other
+// calls, and before this each of them died with it: a request over the limit
+// closed the client's connection, and an answer over the limit closed the
+// server's.
+func TestAMessageTooLargeFailsAlone(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "t.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release := make(chan struct{})
+	srv := &Server{Path: sock, Handler: func(ctx context.Context, req Request) (any, error) {
+		switch req.Type {
+		case "slow":
+			<-release
+			return "slow done", nil
+		case "big":
+			return strings.Repeat("y", MaxFrame*4), nil
+		case "huge":
+			return strings.Repeat("z", MaxResponse), nil
+		}
+		return "ok", nil
+	}}
+	go srv.ListenAndServe(ctx)
+	time.Sleep(50 * time.Millisecond)
+	c := &Client{Path: sock, Timeout: 3 * time.Second}
+	defer c.Close()
+	slow := make(chan string, 1)
+	go func() {
+		var out string
+		if err := c.Call(ctx, "slow", nil, &out); err != nil {
+			out = "no answer: " + err.Error()
+		}
+		slow <- out
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	// An answer may be larger than a request may.
+	var big string
+	if err := c.Call(ctx, "big", nil, &big); err != nil || len(big) != MaxFrame*4 {
+		t.Fatalf("an answer of %d bytes: got %d, %v", MaxFrame*4, len(big), err)
+	}
+	// One past the limit is an error for the caller who asked.
+	if err := c.Call(ctx, "huge", nil, nil); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("an answer over the limit: %v", err)
+	}
+	// And so is a request past its own.
+	if err := c.Call(ctx, "x", map[string]string{"p": strings.Repeat("x", MaxFrame)}, nil); err == nil {
+		t.Fatal("a request over the limit was sent")
+	}
+	// The call that was waiting all along is still waiting, and answered.
+	select {
+	case got := <-slow:
+		t.Fatalf("the waiting call ended early: %s", got)
+	default:
+	}
+	close(release)
+	select {
+	case got := <-slow:
+		if got != "slow done" {
+			t.Fatalf("the waiting call: %s", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the waiting call was never answered")
+	}
+}
+
 func TestPeerUIDRejected(t *testing.T) {
 	sock := filepath.Join(shortTempDir(t), "t.sock")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -83,6 +148,44 @@ func TestPeerUIDRejected(t *testing.T) {
 	c := &Client{Path: sock, Timeout: 500 * time.Millisecond}
 	if err := c.Call(ctx, "x", nil, nil); err == nil {
 		t.Fatal("call from a disallowed uid should fail")
+	}
+}
+
+// One request type may be given longer than the rest, on the server and by
+// the client that asks.
+func TestARequestTypeWithItsOwnTimeLimit(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "t.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &Server{Path: sock, Timeout: 100 * time.Millisecond,
+		TimeoutFor: func(typ string) time.Duration {
+			if typ == "long" {
+				return 2 * time.Second
+			}
+			return 0
+		},
+		Handler: func(ctx context.Context, req Request) (any, error) {
+			select {
+			case <-time.After(400 * time.Millisecond):
+				return "done", nil
+			case <-ctx.Done():
+				return nil, errors.New("cut short")
+			}
+		}}
+	go srv.ListenAndServe(ctx)
+	time.Sleep(50 * time.Millisecond)
+	c := &Client{Path: sock, Timeout: 200 * time.Millisecond}
+	defer c.Close()
+	var out string
+	if err := c.CallWithin(ctx, 2*time.Second, "long", nil, &out); err != nil || out != "done" {
+		t.Fatalf("the long request, given its time by both sides: %v %q", err, out)
+	}
+	var re *RemoteError
+	if err := c.CallWithin(ctx, 2*time.Second, "short", nil, &out); !errors.As(err, &re) || re.Msg != "cut short" {
+		t.Fatalf("another type, on the server's usual limit: %v", err)
+	}
+	if err := c.Call(ctx, "long", nil, &out); err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("the long request on the client's usual limit: %v", err)
 	}
 }
 

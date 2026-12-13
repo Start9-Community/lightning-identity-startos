@@ -1,16 +1,12 @@
 package lnd
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -314,16 +310,8 @@ func (c *Client) DecodePayReq(ctx context.Context, bolt11 string) (*PayReq, erro
 	return &out, nil
 }
 
-// SendPaymentRequest is the body of POST /v2/router/send (SendPaymentV2).
-type SendPaymentRequest struct {
-	PaymentRequest string `json:"payment_request"`
-	AmtMsat        Int64  `json:"amt_msat,omitempty"`
-	FeeLimitMsat   Int64  `json:"fee_limit_msat"`
-	TimeoutSeconds int32  `json:"timeout_seconds"`
-	NoInflightUpd  bool   `json:"no_inflight_updates"`
-}
-
-// Payment is the subset of lnrpc.Payment streamed back by SendPaymentV2.
+// Payment is how a payment ended, as core records it. The guard makes the
+// payment and reports the figures; core never asks LND about one.
 type Payment struct {
 	PaymentHash     string `json:"payment_hash"`
 	PaymentPreimage string `json:"payment_preimage"`
@@ -333,20 +321,6 @@ type Payment struct {
 	FailureReason   string `json:"failure_reason"`
 	CreationTimeNs  Int64  `json:"creation_time_ns"`
 }
-
-// UnresolvedError is returned by SendPaymentV2 when the outcome is unknown:
-// the request went out and no terminal status came back (a timeout, a dropped
-// connection, an error in the middle of the stream). The payment may well be
-// in flight on the node. It must never be treated as a failure; only
-// TrackPayment can say what happened.
-type UnresolvedError struct{ Err error }
-
-func (e *UnresolvedError) Error() string { return "payment outcome unknown: " + e.Err.Error() }
-func (e *UnresolvedError) Unwrap() error { return e.Err }
-
-// ErrPaymentNotFound is TrackPayment's answer for a hash LND never started
-// paying.
-var ErrPaymentNotFound = errors.New("lnd: payment not found")
 
 // IsPaymentHash reports whether s is 32 bytes of lowercase hex.
 func IsPaymentHash(s string) bool {
@@ -361,6 +335,11 @@ func IsPaymentHash(s string) bool {
 	return true
 }
 
+// MaxBolt11 is the longest invoice LND will read (zpay32's limit, what fits
+// one QR code). Nothing longer is passed on, to LND or to the guard: with
+// this bound a request to pay always fits one message to the guard.
+const MaxBolt11 = 7089
+
 // NormalizeBolt11 strips a "lightning:" prefix, lowercases, and accepts only
 // what a BOLT11 invoice can be made of: "ln" followed by bech32 characters.
 func NormalizeBolt11(s string) (string, error) {
@@ -369,7 +348,7 @@ func NormalizeBolt11(s string) (string, error) {
 		s = s[10:]
 	}
 	s = strings.ToLower(s)
-	if len(s) < 12 || len(s) > 8192 || !strings.HasPrefix(s, "ln") {
+	if len(s) < 12 || len(s) > MaxBolt11 || !strings.HasPrefix(s, "ln") {
 		return "", errors.New("not a lightning invoice")
 	}
 	for _, c := range s {
@@ -378,99 +357,4 @@ func NormalizeBolt11(s string) (string, error) {
 		}
 	}
 	return s, nil
-}
-
-// TrackPayment asks LND for the current state of a payment it initiated
-// (TrackPaymentV2, first update only). ErrPaymentNotFound means LND never
-// started one for this hash.
-func (c *Client) TrackPayment(ctx context.Context, paymentHashHex string) (*Payment, error) {
-	if !IsPaymentHash(paymentHashHex) {
-		return nil, fmt.Errorf("payment hash must be 32 bytes hex")
-	}
-	raw, _ := hex.DecodeString(paymentHashHex)
-	// grpc-gateway takes bytes fields in the path as base64.
-	path := "/v2/router/track/" + url.PathEscape(base64.URLEncoding.EncodeToString(raw)) + "?no_inflight_updates=false"
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var out *Payment
-	err := c.stream(ctx, path, func(msg json.RawMessage) error {
-		var p Payment
-		if err := json.Unmarshal(msg, &p); err != nil {
-			return err
-		}
-		out = &p
-		return errStopStream
-	})
-	if out != nil {
-		return out, nil
-	}
-	var le *Error
-	if errors.As(err, &le) && (le.Status == http.StatusNotFound || le.Code == 5) {
-		return nil, ErrPaymentNotFound
-	}
-	if err == nil {
-		err = errors.New("payment stream ended without an update")
-	}
-	return nil, err
-}
-
-var errStopStream = errors.New("stop")
-
-// SendPaymentV2 pays an invoice and returns the terminal Payment. The stream
-// carries the whole attempt; the macaroon used decides what LND and the
-// guard's middleware allow.
-//
-// Three outcomes, and the difference matters for money: a terminal *Payment
-// (SUCCEEDED or FAILED); an *Error, when LND answered the request with an
-// error status before streaming anything; or an *UnresolvedError, when the
-// answer never came.
-func (c *Client) SendPaymentV2(ctx context.Context, req SendPaymentRequest) (*Payment, error) {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v2/router/send", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	if mac := c.macaroonHex(); mac != "" {
-		httpReq.Header.Set("Grpc-Metadata-macaroon", mac)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	res, err := c.http.Do(httpReq)
-	if err != nil {
-		return nil, &UnresolvedError{Err: err}
-	}
-	defer res.Body.Close()
-	if res.StatusCode/100 != 2 {
-		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		return nil, c.refused(errorFrom(res.StatusCode, raw))
-	}
-	sc := bufio.NewScanner(res.Body)
-	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var env struct {
-			Result *Payment `json:"result"`
-			Error  *Error   `json:"error"`
-		}
-		if err := json.Unmarshal(line, &env); err != nil {
-			return nil, &UnresolvedError{Err: fmt.Errorf("decode payment update: %w", err)}
-		}
-		if env.Error != nil {
-			// An error in the middle of the stream says the stream ended,
-			// not how the payment did.
-			return nil, &UnresolvedError{Err: env.Error}
-		}
-		if env.Result != nil && (env.Result.Status == "SUCCEEDED" || env.Result.Status == "FAILED") {
-			return env.Result, nil
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, &UnresolvedError{Err: err}
-	}
-	return nil, &UnresolvedError{Err: errors.New("payment stream ended without a final status")}
 }

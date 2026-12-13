@@ -24,7 +24,7 @@ reach the maintainer.
 
 Include:
 
-- The package version exactly as StartOS shows it, such as `0.1.5:0`.
+- The package version exactly as StartOS shows it, such as `0.2.0:0`.
 - What an attacker gains, and what access they need to start: the public interface alone, a place
   on the LAN, a paired Nostr Wallet Connect app, a signed-in Admin UI session, or code running in
   one of the service's processes.

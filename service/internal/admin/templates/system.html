@@ -19,7 +19,7 @@
 </div>
 
 <div class="card"><h2>Guard</h2>
-<p class="mut">The guard is the only process that reads LND's admin macaroon. It bakes the narrow credentials the rest of this service uses and enforces the sending caps inside LND.</p>
+<p class="mut">The guard is the only process that reads LND's admin macaroon. It bakes the narrow credential the rest of this service uses, and it makes every payment itself, within the sending caps.</p>
 {{if .GuardErr}}<p class="bad">Guard not answering: {{.GuardErr}}</p>{{else}}{{with .Sys}}
 <table class="kv">
 <tr><th>LND state</th><td>{{.LNDState}}</td></tr>
@@ -33,14 +33,32 @@
 {{if .Receive.Caveats}}<tr><th>Caveats</th><td class="mono">{{range .Receive.Caveats}}{{.}}<br>{{end}}</td></tr>{{end}}
 {{if .Receive.RootKey}}<tr><th>LND root key</th><td><span class="mono">{{.Receive.RootKey}}</span> <span class="mut">(used for nothing else; replaced each time the service starts, which ends every earlier receive credential)</span></td></tr>{{end}}
 </table>
-<h3>Spend credential</h3>
-{{if .SendingEnabled}}<table class="kv">
-<tr><th>Status</th><td>{{if .Spend.Baked}}<span class="ok">baked</span>, expires {{.Spend.Expires}} <span class="mut">(renewed hourly)</span>{{else}}<span class="bad">not baked yet</span>{{end}}</td></tr>
-<tr><th>Caps check</th><td>{{if .Middleware}}<span class="ok">registered with LND</span> <span class="mut">(LND passes every payment made with this credential through the guard before it executes)</span>{{else}}<span class="bad">not registered — LND refuses payments until it is</span>{{end}}</td></tr>
-{{if .Spend.Methods}}<tr><th>Allows</th><td class="mono">{{range .Spend.Methods}}{{.}}<br>{{end}}</td></tr>{{end}}
-{{if .Spend.Caveats}}<tr><th>Caveats</th><td class="mono">{{range .Spend.Caveats}}{{.}}<br>{{end}}</td></tr>{{end}}
-{{if .Spend.RootKey}}<tr><th>LND root key</th><td><span class="mono">{{.Spend.RootKey}}</span> <span class="mut">(used for nothing else; deleted when sending is turned off, so LND itself then refuses any copy of this credential)</span></td></tr>{{end}}
-</table>{{else}}<p class="mut">None. Sending is off, so no credential that can pay exists.{{if .Spend.RootKey}} Spend credentials are baked under LND root key <span class="mono">{{.Spend.RootKey}}</span>, which the guard deletes when sending is turned off: LND itself refuses any copy of an earlier one.{{end}}</p>{{end}}
+<h3>Sending</h3>
+<p>{{if .SendingEnabled}}<span class="ok">On.</span>{{else}}Off.{{end}} <span class="mut">Payments are made by the guard, which checks the caps and then calls LND itself. The part of the service that the internet and wallet apps talk to holds no credential that can pay.</span></p>
+{{if and .MaxInFlight .PayWaitSeconds}}<p class="mut">At most {{.MaxInFlight}} payments in flight at once. A wallet is told its payment is still in flight after {{.PayWaitSeconds}} seconds without a result. Both are set with the caps, by the Authorize Sending action in StartOS.</p>{{end}}
+{{if .InFlight}}<table>
+<tr><th>Payments in flight</th><th>Held (sats, with fee limit)</th><th>Since</th></tr>
+{{range .InFlight}}<tr><td class="mono">{{.Hash}}</td><td>{{.Sats}}</td><td>{{.Since}}{{if .Carried}} <span class="warn">(from before the update)</span>{{end}}</td></tr>
+{{end}}</table>
+<p class="mut">Each counts against the 24-hour cap until your node says how it ended. If your node will never finish one (its record says in flight, with no HTLC out, long after it was sent), the Release Payment action in StartOS gives its reservation up. The guard does that only for a payment at least ten minutes old whose record it has watched for ten minutes without anything being sent, so the action may tell you to ask again.</p>
+{{if .Carried}}<p class="warn">A payment marked "from before the update" was let through by an earlier version, which let the app that asked for it say how long your node may go on trying. Your node can still send it long after it was asked for, so the guard does not release such a payment while your node's record of it has not ended, whoever asks and however old it is. It is settled by itself when your node finishes with it. Until then what is held for it counts against the 24-hour cap; allow for that when you set the cap.</p>{{end}}{{end}}
+{{if .Unresolved}}<table>
+<tr><th>No record on your node</th><th>Counted (sats, with fee limit)</th><th>Since</th></tr>
+{{range .Unresolved}}<tr><td class="mono">{{.Hash}}</td><td>{{.Sats}}</td><td>{{.Since}}</td></tr>
+{{end}}</table>
+<p class="warn">The guard held {{if eq (len .Unresolved) 1}}this payment{{else}}these payments{{end}}, lost sight of {{if eq (len .Unresolved) 1}}it{{else}}them{{end}} (a restart, or a connection to your node that broke), and your node has no record of {{if eq (len .Unresolved) 1}}it{{else}}them{{end}}. A payment that never reached your node looks like this. So does one that was made and whose record was since deleted from your node, and the guard cannot tell which. So it counts what it held as spent, against the 24-hour cap, until that is a day old, and the amount stays held in the identity's balance. If you know the payment was not made, run the Release Payment action in StartOS with its hash: the amount goes back to the identity. If it was made, leave it, or adjust the identity's balance yourself.</p>{{end}}
+{{if .Watched}}<table>
+<tr><th>Released, and still watched</th><th>Since</th></tr>
+{{range .Watched}}<tr><td class="mono">{{.Hash}}</td><td>{{.Since}}</td></tr>
+{{end}}</table>
+<p class="mut">You released {{if eq (len .Watched) 1}}this payment{{else}}these payments{{end}} while your node's record of {{if eq (len .Watched) 1}}it{{else}}them{{end}} had not ended. Nothing is held for {{if eq (len .Watched) 1}}it{{else}}them{{end}}. If your node pays one after all, the guard counts it against the 24-hour cap then and says so here and in its log.</p>{{end}}
+{{if .Awaiting}}<table>
+<tr><th>Pending, and older than the guard's record</th><th>Held (sats, with fee limit)</th><th>Since</th></tr>
+{{range .Awaiting}}<tr><td class="mono">{{.Hash}}</td><td>{{.Sats}}</td><td>{{.Since}}</td></tr>
+{{end}}</table>
+<p class="warn">The guard cannot say how {{if eq (len .Awaiting) 1}}this payment{{else}}these payments{{end}} ended. {{if eq (len .Awaiting) 1}}It was{{else}}They were{{end}} begun before the guard's record of the payments it makes: before this version, which is the first in which the guard makes every payment itself, or longer ago than the guard remembers (about a month). The amount stays held in the identity's balance until you run the Release Payment action in StartOS with the payment hash. The guard then reads your node's record of the payment and books it as sent or gives the amount back. If your node has no record of it either, the guard puts it down as failed and the amount goes back to the identity, so check first that the payment was not made: a payment whose record was deleted from your node looks the same.</p>{{end}}
+{{with .PaidAfterRelease}}<p class="warn">{{.At}}: <span class="mono">{{.Hash}}</span>. {{.Result}}</p>{{end}}
+{{with .LastRelease}}<p class="mut">Last Release Payment request, {{.At}}: <span class="mono">{{.Hash}}</span>. {{.Result}}</p>{{end}}
 {{end}}{{end}}
 </div>
 {{template "foot" .}}

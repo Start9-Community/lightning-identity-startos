@@ -17,6 +17,8 @@ import (
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guardapi"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
@@ -61,6 +63,8 @@ func newSendingRigWith(t *testing.T, maxPayMsat, max24hMsat int64, adjust func(*
 		// Fast enough to watch: the guard asks LND about a reservation
 		// once it is 300 ms old, ten times a second.
 		LookupEvery: 100 * time.Millisecond, LookupAfter: 300 * time.Millisecond,
+		// And a payment the recipient holds is answered "in flight" soon.
+		PayWait: 400 * time.Millisecond,
 	}
 	if adjust != nil {
 		adjust(&gcfg)
@@ -81,7 +85,6 @@ func newSendingRigWith(t *testing.T, maxPayMsat, max24hMsat int64, adjust func(*
 		}
 		time.Sleep(50 * time.Millisecond)
 	})
-	waitFor(t, "middleware registered", 10*time.Second, func() bool { return grpcFake.registered() == guard.MiddlewareName })
 	svc, err := core.New(core.Config{
 		DataDir: filepath.Join(dir, "core"), CredentialsDir: credDir, IdentitiesDir: filepath.Join(dir, "identities"),
 		GuardSocket: filepath.Join(sockDir, "g.sock"), EdgeSocket: filepath.Join(sockDir, "e.sock"), EdgeUIDs: []uint32{me},
@@ -107,10 +110,7 @@ func newSendingRigWith(t *testing.T, maxPayMsat, max24hMsat int64, adjust func(*
 	if err := os.WriteFile(filepath.Join(guardDir, "authorization.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "spend credential", 15*time.Second, func() bool {
-		st, err := os.Stat(filepath.Join(credDir, "spend.macaroon"))
-		return err == nil && st.Size() > 0
-	})
+	waitFor(t, "sending is on", 15*time.Second, svc.SendingEnabled)
 	return &sendingRig{ctx: ctx, svc: svc, nwc: n, lnd: lndFake, grpc: grpcFake, alice: alice, conn: conn}
 }
 
@@ -167,10 +167,8 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 		t.Fatalf("balance must stay held while in flight: %+v", bal)
 	}
 
-	// The guard heard nothing: LND says nothing to the middleware when a
-	// caller hangs up. It asks LND about the reservation itself, is told
-	// the payment is in flight, and keeps it reserved, however often it
-	// asks.
+	// The guard's caller stopped waiting; the guard did not. It holds the
+	// payment reserved for as long as LND calls it in flight.
 	time.Sleep(time.Second)
 	gs, _ := r.svc.GuardStatus(r.ctx)
 	if reserved, _ := gs["reserved_msat"].(float64); int64(reserved) != 40_400_000 {
@@ -194,7 +192,11 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 
 	// 4. The recipient settles. The ledger follows LND: settled, real fee.
 	r.grpc.release(holdHash, true)
-	r.svc.ReconcilePaymentsOnce(r.ctx)
+	waitFor(t, "the guard hears of the settlement and core asks it", 5*time.Second, func() bool {
+		r.svc.ReconcilePaymentsOnce(r.ctx)
+		p, _ := r.svc.Store().GetPayment(holdHash)
+		return p.State != store.PaymentPending
+	})
 	p, _ = r.svc.Store().GetPayment(holdHash)
 	if p.State != store.PaymentSettled || p.FeeMsat != 1000 || r.svc.Preimage(p.PreimageEnc) == "" {
 		t.Fatalf("settled hold payment not booked: %+v", p)
@@ -221,7 +223,11 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 		t.Fatalf("second held payment: %q", p.State)
 	}
 	r.grpc.release(hash2, false)
-	r.svc.ReconcilePaymentsOnce(r.ctx)
+	waitFor(t, "the guard hears of the failure and core asks it", 5*time.Second, func() bool {
+		r.svc.ReconcilePaymentsOnce(r.ctx)
+		p, _ := r.svc.Store().GetPayment(hash2)
+		return p.State != store.PaymentPending
+	})
 	if p, _ := r.svc.Store().GetPayment(hash2); p.State != store.PaymentFailed {
 		t.Fatalf("failed hold payment not released: %q", p.State)
 	}
@@ -265,28 +271,44 @@ func TestHoldInvoiceCannotFreeBalance(t *testing.T) {
 	})
 }
 
-// TestGuardCapsSurviveOverflow drives LND directly with the spend credential,
-// as a compromised core would, using a fee limit chosen so that amount +
-// fee limit wraps around int64. The guard's caps are the hard layer: they
-// must hold against arithmetic tricks, not only against honest requests.
+// askGuard sends the guard a request over its socket, as core does and as
+// anything running as core could.
+func (r *sendingRig) askGuard(t *testing.T, typ string, params any) guardapi.PayResult {
+	t.Helper()
+	c := &ipc.Client{Path: r.svc.Config().GuardSocket, Timeout: 5 * time.Second}
+	defer c.Close()
+	var res guardapi.PayResult
+	if err := c.Call(r.ctx, typ, params, &res); err != nil {
+		t.Fatalf("guard %s: %v", typ, err)
+	}
+	return res
+}
+
+// TestGuardCapsSurviveOverflow asks the guard directly, as a compromised core
+// would, with figures chosen so that amount plus fee limit wraps around
+// int64. The guard's caps are the hard layer: they must hold against
+// arithmetic tricks, not only against honest requests. And what core cannot
+// say at all changes nothing: the guard reads three fields.
 func TestGuardCapsSurviveOverflow(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e")
 	}
 	r := newSendingRig(t, 60_000_000, 120_000_000) // 60k sats per payment, 120k per day
-	direct, err := lnd.New(r.lnd.srv.URL, r.lnd.caFile, filepath.Join(r.svc.Config().CredentialsDir, "spend.macaroon"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, req := range map[string]lnd.SendPaymentRequest{
-		"fee limit wraps the sum negative": {PaymentRequest: makeFakeInvoice(5_000_000_000, false), FeeLimitMsat: lnd.Int64(math.MaxInt64 - 1_000_000_000), TimeoutSeconds: 10},
-		"negative fee limit":               {PaymentRequest: makeFakeInvoice(100_000_000, false), FeeLimitMsat: lnd.Int64(-90_000_000), TimeoutSeconds: 10},
-		"amountless amount wraps":          {PaymentRequest: makeFakeInvoice(0, false), AmtMsat: lnd.Int64(math.MaxInt64 - 5), FeeLimitMsat: 1000, TimeoutSeconds: 10},
+	for name, req := range map[string]map[string]any{
+		"fee limit wraps the sum negative": {"invoice": makeFakeInvoice(5_000_000_000, false), "fee_limit_msat": int64(math.MaxInt64 - 1_000_000_000)},
+		"negative fee limit":               {"invoice": makeFakeInvoice(100_000_000, false), "fee_limit_msat": -90_000_000},
+		"amountless amount wraps":          {"invoice": makeFakeInvoice(0, false), "amt_msat": int64(math.MaxInt64 - 5), "fee_limit_msat": 1000},
+		"over the per-payment cap":         {"invoice": makeFakeInvoice(59_900_000, false), "fee_limit_msat": 200_000},
 	} {
-		res, err := direct.SendPaymentV2(r.ctx, req)
-		if err == nil || !strings.Contains(err.Error(), "guard:") {
-			t.Errorf("%s: the guard let it through: res=%+v err=%v", name, res, err)
+		if res := r.askGuard(t, "pay", req); res.Status != guardapi.PayRefused || !strings.Contains(res.Reason, "guard:") {
+			t.Errorf("%s: the guard let it through: %+v", name, res)
 		}
+	}
+	r.grpc.mu.Lock()
+	sent := len(r.grpc.payments)
+	r.grpc.mu.Unlock()
+	if sent != 0 {
+		t.Errorf("the node was sent %d payment(s)", sent)
 	}
 	gs, _ := r.svc.GuardStatus(r.ctx)
 	if spent, _ := gs["spent_24h_msat"].(float64); spent != 0 {
@@ -845,4 +867,222 @@ func TestNWCSpecAlignment(t *testing.T) {
 	if states["expired"] != 1 || states["failed"] != 1 || states["pending"] < 3 || states["settled"] != 3 {
 		t.Fatalf("states with unpaid=true: %v", states)
 	}
+}
+
+// Core holds nothing that can pay or ask LND about a payment: it asks the
+// guard. So a payment in flight when sending is turned off is still followed
+// to its end, where it used to wait for sending to be turned on again.
+func TestAPaymentInFlightIsFollowedWithSendingOff(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	if _, err := r.svc.Adjust(r.alice, 50_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
+	}
+	hold := makeHoldInvoice(30_000_000)
+	hash := strings.Split(hold, "x")[2]
+	r.call("pay_invoice", map[string]any{"invoice": hold})
+	if p, _ := r.svc.Store().GetPayment(hash); p == nil || p.State != store.PaymentPending {
+		t.Fatalf("a held payment: %+v", p)
+	}
+	if _, err := r.svc.DisableSending(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing new is paid.
+	if code, _ := r.call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(1_000_000, false)}); code == "" {
+		t.Fatal("a payment went through with sending off")
+	}
+	r.grpc.release(hash, true)
+	waitFor(t, "the payment in flight is settled in core's ledger", 5*time.Second, func() bool {
+		r.svc.ReconcilePaymentsOnce(r.ctx)
+		p, _ := r.svc.Store().GetPayment(hash)
+		return p.State == store.PaymentSettled
+	})
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.Available != 50_000_000-30_001_000 || bal.InFlight != 0 {
+		t.Fatalf("balance afterwards: %+v", bal)
+	}
+}
+
+// A payment core has on its books that the guard never made (the request
+// was lost on the way) is given back, but not at once: a request the guard
+// had not yet read could still be acted on a moment later.
+func TestAPaymentTheGuardNeverTookIsGivenBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	if _, err := r.svc.Adjust(r.alice, 50_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
+	}
+	old := core.UnknownAfter
+	core.UnknownAfter = 700 * time.Millisecond
+	defer func() { core.UnknownAfter = old }()
+	inv := makeFakeInvoice(10_000_000, false)
+	hash := strings.Split(inv, "x")[2]
+	lost := &store.Payment{PaymentHash: hash, IdentityID: r.alice.ID, ConnectionID: "c-pay", AmountMsat: 10_000_000, FeeLimitMsat: 100_000, Bolt11: inv, State: store.PaymentPending, CreatedAt: time.Now().UTC()}
+	if err := r.svc.Store().PutPayment(lost); err != nil {
+		t.Fatal(err)
+	}
+	r.svc.ReconcilePaymentsOnce(r.ctx)
+	if p, _ := r.svc.Store().GetPayment(hash); p.State != store.PaymentPending {
+		t.Fatalf("a payment the guard does not know, straight away: %q, want it still pending", p.State)
+	}
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.InFlight != 10_100_000 {
+		t.Fatalf("it holds %d msat of the balance, want 10100000", bal.InFlight)
+	}
+	time.Sleep(800 * time.Millisecond)
+	r.svc.ReconcilePaymentsOnce(r.ctx)
+	p, _ := r.svc.Store().GetPayment(hash)
+	if p.State != store.PaymentFailed || !strings.Contains(p.FailureReason, "no record") {
+		t.Fatalf("once it is old enough: %q (%s)", p.State, p.FailureReason)
+	}
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.Available != 50_000_000 || bal.InFlight != 0 {
+		t.Fatalf("balance afterwards: %+v", bal)
+	}
+	r.grpc.mu.Lock()
+	paid := r.grpc.payments[hash] != nil
+	r.grpc.mu.Unlock()
+	if paid {
+		t.Fatal("the node paid it")
+	}
+}
+
+// A payment begun before the guard's record of payments begins is one the
+// guard cannot answer for: an earlier version may have let it through, and
+// it may be in flight. Core does not take "no record" to mean "never made"
+// of such a payment, however old it is. It stays pending, its amount held,
+// until the operator has the guard look at the node's record of it; then
+// the guard has an answer and core books it.
+func TestAPaymentFromBeforeTheGuardsRecordWaitsForTheOperator(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	if _, err := r.svc.Adjust(r.alice, 50_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
+	}
+	oldUnknown, oldLong, oldQuiet := core.UnknownAfter, guard.ReleaseAfterLong, guard.ReleaseQuiet
+	core.UnknownAfter, guard.ReleaseAfterLong, guard.ReleaseQuiet = 0, 0, 0
+	defer func() { core.UnknownAfter, guard.ReleaseAfterLong, guard.ReleaseQuiet = oldUnknown, oldLong, oldQuiet }()
+	guardDir := filepath.Join(filepath.Dir(r.lnd.caFile), "guard")
+	long := time.Now().Add(-time.Hour).UTC()
+	row := func(node string) string {
+		t.Helper()
+		inv := makeFakeInvoice(10_000_000, false)
+		hash := strings.Split(inv, "x")[2]
+		p := &store.Payment{PaymentHash: hash, IdentityID: r.alice.ID, ConnectionID: "c-pay", AmountMsat: 10_000_000, FeeLimitMsat: 100_000, Bolt11: inv, State: store.PaymentPending, CreatedAt: long}
+		if err := r.svc.Store().PutPayment(p); err != nil {
+			t.Fatal(err)
+		}
+		r.grpc.mu.Lock()
+		r.grpc.payments[hash] = &fakePayment{Hash: hash, Preimage: strings.Repeat("ab", 32), Msat: 10_000_000, FeeMsat: 1000, Status: node, Created: long}
+		r.grpc.mu.Unlock()
+		return hash
+	}
+	paid, stuck := row("SUCCEEDED"), row("IN_FLIGHT")
+	state := func(hash string) *store.Payment {
+		t.Helper()
+		p, err := r.svc.Store().GetPayment(hash)
+		if err != nil || p == nil {
+			t.Fatalf("payment %s: %v", hash, err)
+		}
+		return p
+	}
+	for i := 0; i < 2; i++ {
+		r.svc.ReconcilePaymentsOnce(r.ctx)
+	}
+	for _, h := range []string{paid, stuck} {
+		if p := state(h); p.State != store.PaymentPending {
+			t.Fatalf("a payment older than the guard's record was booked as %q (%s) on the guard's having no record of it", p.State, p.FailureReason)
+		}
+	}
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.InFlight != 20_200_000 {
+		t.Fatalf("the two hold %d msat, want 20200000", bal.InFlight)
+	}
+	if w := r.svc.PaymentsAwaitingOperator(nil); len(w) != 2 {
+		t.Fatalf("%d payments wait for the operator, want 2", len(w))
+	}
+	// The StartOS action, for each.
+	n := 0
+	release := func(hash string) string {
+		t.Helper()
+		n++
+		raw, _ := json.Marshal(guard.Release{ID: fmt.Sprint("rel-", n), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), PaymentHash: hash})
+		if err := os.WriteFile(filepath.Join(guardDir, "release.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var result string
+		waitFor(t, "the guard to act on the request", 5*time.Second, func() bool {
+			st, err := r.svc.GuardStatus(r.ctx)
+			last, _ := st["last_release"].(map[string]any)
+			result, _ = last["result"].(string)
+			return err == nil && last["payment_hash"] == hash
+		})
+		r.svc.ReconcilePaymentsOnce(r.ctx)
+		return result
+	}
+	if result := release(paid); !strings.Contains(result, "succeeded") {
+		t.Fatalf("the paid one: %s", result)
+	}
+	if p := state(paid); p.State != store.PaymentSettled || p.FeeMsat != 1000 {
+		t.Fatalf("the paid one in core: %q, fee %d", p.State, p.FeeMsat)
+	}
+	if result := release(stuck); !strings.Contains(result, "no HTLC out") {
+		t.Fatalf("the stuck one: %s", result)
+	}
+	if p := state(stuck); p.State != store.PaymentFailed || !strings.Contains(p.FailureReason, "released by the operator") {
+		t.Fatalf("the stuck one in core: %q (%s)", p.State, p.FailureReason)
+	}
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.Available != 50_000_000-10_001_000 || bal.InFlight != 0 {
+		t.Fatalf("balance afterwards: %+v", bal)
+	}
+	if w := r.svc.PaymentsAwaitingOperator(nil); len(w) != 0 {
+		t.Fatalf("%d payments still wait for the operator", len(w))
+	}
+	// What left the node is in the guard's window.
+	if _, spent := r.window(); spent != 10_001_000 {
+		t.Fatalf("the guard counts %d msat spent, want 10001000", spent)
+	}
+}
+
+// If the guard does not answer a payment request in time, core assumes
+// nothing: the guard may have taken the request all the same. The payment
+// stays pending, and the guard's own record of it decides.
+func TestNoAnswerFromTheGuardLeavesThePaymentPending(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	r := newSendingRig(t, 60_000_000, 500_000_000)
+	if _, err := r.svc.Adjust(r.alice, 50_000_000, "opening balance"); err != nil {
+		t.Fatal(err)
+	}
+	// Core gives up after 100 ms; the guard answers "in flight" after 400.
+	oldWait, oldSlack := core.SendWait, core.GuardSlack
+	core.SendWait, core.GuardSlack = 50*time.Millisecond, 50*time.Millisecond
+	defer func() { core.SendWait, core.GuardSlack = oldWait, oldSlack }()
+	hold := makeHoldInvoice(20_000_000)
+	hash := strings.Split(hold, "x")[2]
+	start := time.Now()
+	r.call("pay_invoice", map[string]any{"invoice": hold})
+	if took := time.Since(start); took > 350*time.Millisecond {
+		t.Fatalf("the request took %v: core waited for the guard's answer, so this tested nothing", took)
+	}
+	if p, _ := r.svc.Store().GetPayment(hash); p == nil || p.State != store.PaymentPending {
+		t.Fatalf("with no answer from the guard: %+v, want the payment pending", p)
+	}
+	if bal, _ := r.svc.Balance(r.alice.ID); bal.InFlight != 20_200_000 {
+		t.Fatalf("it holds %d msat of the balance, want 20200000", bal.InFlight)
+	}
+	// The guard had taken it, and the recipient is paid.
+	waitFor(t, "the guard holds the payment", 3*time.Second, func() bool {
+		reserved, _ := r.window()
+		return reserved == 20_200_000
+	})
+	r.grpc.release(hash, true)
+	waitFor(t, "core books what the guard says", 5*time.Second, func() bool {
+		r.svc.ReconcilePaymentsOnce(r.ctx)
+		p, _ := r.svc.Store().GetPayment(hash)
+		return p.State == store.PaymentSettled
+	})
 }

@@ -51,9 +51,6 @@ func TestInvoiceAndHashCannotSteerTheRequest(t *testing.T) {
 		if _, err := c.LookupInvoice(ctx, bad); err == nil {
 			t.Errorf("LookupInvoice accepted %q", bad)
 		}
-		if _, err := c.TrackPayment(ctx, bad); err == nil {
-			t.Errorf("TrackPayment accepted %q", bad)
-		}
 	}
 	mu.Lock()
 	n := len(seen)
@@ -76,61 +73,37 @@ func TestInvoiceAndHashCannotSteerTheRequest(t *testing.T) {
 	}
 }
 
-// LND's REST gateway refuses a streaming call with the error wrapped in an
-// envelope; the message must come out bare, as the guard wrote it.
-func TestSendPaymentRefusalMessage(t *testing.T) {
-	const msg = "guard: payment of 15000 msat (with fee limit) exceeds the per-payment cap of 10000 msat"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":{"code":2,"message":"` + msg + `","details":[]}}`))
-	}))
-	defer srv.Close()
-	c := &Client{baseURL: srv.URL, http: srv.Client()}
-	_, err := c.SendPaymentV2(context.Background(), SendPaymentRequest{})
-	e, ok := err.(*Error)
-	if !ok {
-		t.Fatalf("err = %T %v, want *Error", err, err)
-	}
-	if e.Message != msg || e.Code != 2 {
-		t.Fatalf("got code %d message %q", e.Code, e.Message)
-	}
-}
-
 // A streaming endpoint wraps its error as {"error": {...}}. Every reader of
-// a non-2xx answer has to look inside, not only SendPaymentV2: TrackPayment
-// tells "the node never started this payment" from "the node could not be
-// asked" by the code in there, and the first releases an identity's balance
-// while the second must not.
+// a non-2xx answer has to look inside: whether LND refused the credential is
+// read from the message in there, and that decides whether core asks the
+// guard for another.
 func TestStreamErrorsAreUnwrapped(t *testing.T) {
-	hash := strings.Repeat("ab", 32)
 	for _, c := range []struct {
-		name     string
-		status   int
-		body     string
-		notFound bool
-		message  string
+		name    string
+		status  int
+		body    string
+		message string
+		refusal bool
 	}{
-		{"wrapped not found behind a 500", 500, `{"error":{"code":5,"message":"payment isn't initiated","details":[]}}`, true, ""},
-		{"bare not found", 404, `{"code":5,"message":"payment isn't initiated"}`, true, ""},
-		{"wrapped refusal", 500, `{"error":{"code":2,"message":"cannot get macaroon: root key with id 7 doesn't exist","details":[]}}`, false, "cannot get macaroon: root key with id 7 doesn't exist"},
-		{"not JSON", 502, "bad gateway\n", false, "bad gateway"},
+		{"wrapped refusal", 500, `{"error":{"code":2,"message":"cannot get macaroon: root key with id 7 doesn't exist","details":[]}}`, "cannot get macaroon: root key with id 7 doesn't exist", true},
+		{"wrapped, not a refusal", 500, `{"error":{"code":2,"message":"wallet locked","details":[]}}`, "wallet locked", false},
+		{"bare", 500, `{"code":2,"message":"verification failed: signature mismatch after caveat verification"}`, "verification failed: signature mismatch after caveat verification", true},
+		{"not JSON", 502, "bad gateway\n", "bad gateway", false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(c.status)
 			_, _ = w.Write([]byte(c.body))
 		}))
 		cli := &Client{baseURL: srv.URL, http: srv.Client()}
-		_, err := cli.TrackPayment(context.Background(), hash)
+		err := cli.SubscribeInvoices(context.Background(), 0, 0, func(*Invoice) error { return nil })
 		srv.Close()
-		if c.notFound {
-			if !errors.Is(err, ErrPaymentNotFound) {
-				t.Errorf("%s: err = %v, want ErrPaymentNotFound", c.name, err)
-			}
-			continue
-		}
 		var e *Error
 		if !errors.As(err, &e) || e.Message != c.message || e.Status != c.status {
 			t.Errorf("%s: err = %v, want status %d message %q", c.name, err, c.status, c.message)
+			continue
+		}
+		if got := IsPermissionDenied(err); got != c.refusal {
+			t.Errorf("%s: IsPermissionDenied = %v, want %v", c.name, got, c.refusal)
 		}
 	}
 }
