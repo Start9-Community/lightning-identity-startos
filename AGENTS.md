@@ -85,14 +85,16 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   if LND had answered the guard's call with an error. Where the guard heard nothing,
   LND may have made the payment and its record been deleted: the amount stays counted
   and the payment is `unresolved`, for the operator.
-- LND keeps one record per payment hash. Automatic reconciliation and Release Payment
-  use `payment.recordRelation` to identify the attempt a record belongs to. One of the two
-  looks at a hash at a time (`claimAttemptLookup`), a release decides only on what is
-  under the hash when it decides, and `reservePayment` refuses a second payment under a
-  hash whatever became of the claim. A payment
-  the guard makes carries the mark of the record that was there before it asked; a
-  record with that mark is not its own. Only a payment taken over from before 0.2.0:0
-  goes by the record's creation time.
+- LND keeps one record per payment hash, and it is not always the guard's payment. Never
+  decide whose it is by comparing a clock with LND's. Automatic reconciliation and
+  Release Payment use `payment.recordRelation` to identify the attempt a record belongs
+  to. One of the two looks at a hash at a time (`claimAttemptLookup`), a release decides
+  only on what is under the hash when it decides, and `reservePayment` refuses a second
+  payment under a hash whatever became of the claim. A payment the guard makes carries
+  the mark of the record that was there before it asked (`payment.before`); a record with
+  that mark is not its own and any other is. Only a payment taken over from a version
+  before 0.2.0:0, which has no mark, goes by the record's creation time, and where that
+  does not fit the guard says nothing and leaves it to the operator.
 - What an earlier version left in `state.json` is taken over once, at the first start
   (`State.Layout`). A ledger entry is a spend; never follow one again at a later start.
 - `payment` answers only for payments the guard made, from the guard's own record, never

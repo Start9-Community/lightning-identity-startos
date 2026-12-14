@@ -200,11 +200,14 @@ type payment struct {
 	// than carriedMargin after the time written down. booked: that version
 	// had it in its ledger, as spent.
 	carried, booked bool
-	released        bool
+	// released: the operator gave its reservation up (release.go). It
+	// holds nothing (msat is zero, was is what it held) and is still
+	// watched: if LND pays it after all, it is booked.
+	released bool
 	// The released hold; zero for a watch that never held a reservation.
 	was    int64
-	done   chan struct{}
-	result PayResult // valid once done is closed
+	done   chan struct{} // closed when the payment has ended
+	result PayResult     // valid once done is closed
 }
 
 // carriedMargin is how much later than the time an earlier version wrote
@@ -378,6 +381,8 @@ func (g *Guard) reservePayment(hash string, total int64, before mark) (p *paymen
 	previous, hadOutcome := g.state.Outcomes[hash]
 	delete(g.state.Outcomes, hash)
 	if err := g.saveStateLocked(); err != nil {
+		// A reservation that cannot be written down could be forgotten by a
+		// restart while the payment is in flight: refuse rather than risk it.
 		delete(g.payments, hash)
 		if hadOutcome {
 			g.state.Outcomes[hash] = previous
@@ -610,6 +615,32 @@ func (p *payment) recordRelation(u *lnrpc.Payment) recordRelation {
 	return recordCurrent
 }
 
+// resolvePayment asks LND for the record of a payment the guard is not
+// following on its own stream, and settles it if the record says how it
+// ended.
+//
+// Whose record it is shown is the question (recordRelation). LND keeps one
+// record per hash, and the one it shows may be of an earlier payment of the
+// same invoice, or of one made by something else on the node.
+//
+//   - A payment the guard made: the record is this payment's unless it is
+//     the record that was there before the guard asked, unchanged (p.before).
+//     That, and no record at all, mean LND has nothing of this payment. Each
+//     is also what LND shows in the moment between taking a request and
+//     writing its record, so it is believed only when it is seen twice,
+//     LookupAfter apart (absentTwiceLocked). No clock is compared with LND's.
+//     What follows from it depends on what the guard heard on its own call.
+//     If LND answered with an error, it refused, and the reservation is
+//     given back. If the call ended with no answer, or the guard was
+//     restarted, LND may have made the payment and lost its record since:
+//     the guard does not guess, and the payment ends as unresolved.
+//   - A payment an earlier version wrote down: there is no mark from before
+//     it. The record is its own if it was created by the time written down
+//     (carriedMargin); a later one is of some other payment. With none that
+//     could be its own, the guard does not guess: unresolved.
+//   - A payment the operator released: whatever the record says. If the
+//     node paid it, it is booked; when the record has ended, or is gone, the
+//     watch is over.
 func (g *Guard) resolvePayment(ctx context.Context, conn *lndgrpc.Conn, p *payment) {
 	u, err := g.lndRecord(ctx, conn, p.hash)
 	if err != nil && status.Code(err) != codes.NotFound {
@@ -650,6 +681,8 @@ func (g *Guard) resolvePayment(ctx context.Context, conn *lndgrpc.Conn, p *payme
 			return
 		}
 		if p.decisive {
+			// LND answered the guard's call with an error, and has nothing of
+			// the payment now or a minute later: it refused to begin.
 			why := p.why
 			if why == "" {
 				why = "the node refused this payment"
@@ -657,6 +690,18 @@ func (g *Guard) resolvePayment(ctx context.Context, conn *lndgrpc.Conn, p *payme
 			g.finishPaymentLocked(p, PayResult{Status: PayRefused, PaymentHash: p.hash, Reason: why})
 			return
 		}
+	}
+	switch {
+	case p.carried && u != nil:
+		g.log.Warn("guard: the node's record of a payment from before the update is of a later payment; it stays counted as it was, for the operator", "hash", p.hash)
+	case p.carried:
+		g.log.Warn("guard: the node has no record of a payment from before the update; it stays counted as it was, for the operator", "hash", p.hash)
+	default:
+		// The guard's call ended without a word from LND, or this
+		// process never saw it end. A payment that never reached LND
+		// looks like this. So does one LND made whose record has been
+		// deleted since, and the guard cannot tell them apart.
+		g.log.Warn("guard: the node has no record of a payment the guard may have asked for; it stays counted as spent, for the operator", "hash", p.hash, "msat", p.msat)
 	}
 	g.finishPaymentLocked(p, PayResult{Status: PayUnresolved, PaymentHash: p.hash, Reason: "the node has no record of this payment that could be its own"})
 }

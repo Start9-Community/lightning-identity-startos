@@ -214,11 +214,17 @@ func (g *Guard) decideReleaseLocked(hash string, p *payment, u *lnrpc.Payment) (
 	if u == nil {
 		g.rememberOutcomeLocked(hash, PayResult{Status: PayFailed, PaymentHash: hash, Reason: "put down as failed by the operator: the node has no record of this payment"})
 		if ended {
+			// One the guard could not account for. The operator's word settles
+			// it for whoever asked; what the guard counted for it stays counted.
 			return true, "Your node has no record of this payment. It is put down as failed on your word, and its amount goes back to the identity. What the guard counted for it against the 24-hour cap stays counted until it is a day old."
 		}
 		return true, "Your node has no record of this payment, and the guard was holding nothing for it. It is put down as failed."
 	}
 	if res, terminal := terminalResult(hash, u); terminal {
+		// A payment the guard followed: its proof goes to whoever asked
+		// for it. Of any other payment the guard says how it ended and
+		// what it cost, and keeps the proof to itself: nothing shows
+		// that the payment was this service's.
 		if p != nil {
 			g.finishPaymentLocked(p, res)
 		} else {
@@ -228,6 +234,8 @@ func (g *Guard) decideReleaseLocked(hash string, p *payment, u *lnrpc.Payment) (
 			return false, "Your node's record says this payment succeeded. It is booked as spent; nothing was released."
 		}
 		if ended {
+			// One the guard could not account for: the record now shown
+			// may be of another attempt at the invoice.
 			return true, "Your node's record under this payment hash says failed. The payment is put down as failed, and its amount goes back to the identity. What the guard counted for it against the 24-hour cap stays counted until it is a day old."
 		}
 		return true, "Your node's record says this payment failed. It is released."
@@ -235,7 +243,12 @@ func (g *Guard) decideReleaseLocked(hash string, p *payment, u *lnrpc.Payment) (
 	return g.releaseUnfinishedLocked(hash, p, u)
 }
 
+// releaseUnfinishedLocked gives up what is held for a payment whose record
+// has not ended, puts it down as failed, and keeps it to be watched. p is the
+// payment if the guard holds one.
 func (g *Guard) releaseUnfinishedLocked(hash string, p *payment, u *lnrpc.Payment) (bool, string) {
+	// Not ended. How long it must have been so depends on whether the
+	// guard knows how long LND will go on trying.
 	at := time.Unix(0, u.GetCreationTimeNs())
 	need, state := ReleaseAfterLong, "in flight"
 	if p != nil {
@@ -285,7 +298,10 @@ func htlcsOut(u *lnrpc.Payment) (n int) {
 	return n
 }
 
-// rememberOutcomeLocked records a vouched outcome without replacing a ledger entry.
+// rememberOutcomeLocked records how a payment ended that the guard was not
+// holding: one from before its record begins, vouched for by the operator.
+// A success is counted as spent from now, unless the ledger has the payment
+// already (an earlier version's entry, kept as it was).
 func (g *Guard) rememberOutcomeLocked(hash string, res PayResult) {
 	now := time.Now().UTC()
 	if res.Status == PaySucceeded {
