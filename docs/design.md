@@ -783,6 +783,8 @@ The last changes of this version (a payment the guard loses sight of, a payment 
 
 The version as it is released (with 0.1.6:0 merged and the changes from the review of its pull request, §17.7: the sums kept whole and the one check of a connection's limits) was installed on 2026-12-13: a zap to another node, a zap to an identity on the same node and a payment received from another node, and each identity's balance moved as it should.
 
+With the changes from the review of the public pull request installed (2026-12-14), on a node where sending was already on: the action appears as Configure Sending and its form opened on what was in force. Sending was turned off with it; a payment to an identity on the same node and a zap to another node were then both refused, and a payment was still received. Sending was turned on again with it, and zaps went out. Not seen: the form on a guard nothing has been asked of, and anything of what the review changed in Release Payment.
+
 Not yet seen on a node: a payment LND fails; a payment held in flight; an update with a payment pending; a Release Payment that releases, or that says to ask again; a released payment; a rotation of LND's macaroons; and the guard letting go of an outcome.
 
 Left for later: Rotate wallet key as one transaction (§17.6); a rule under which the guard could release a payment LND will never finish without being asked, if LND's record can show that state for certain; and paying BOLT12 offers (§8), which would be a third request to the guard and not a credential for LNDK.
