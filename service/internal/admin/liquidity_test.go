@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
 func testAdmin(t *testing.T) *Server {
@@ -101,6 +104,9 @@ func TestDashboardLiquidityStates(t *testing.T) {
 			want: []string{"&lt;script&gt;alert(1)&lt;/script&gt;"}, not: []string{"<script>alert(1)"}},
 		{name: "all offline", liquidity: `{"channels":1,"active":0,"offline_send_msat":290000000,"list":[{"peer":"A","active":false,"can_send_msat":290000000,"can_receive_msat":690000000}]}`,
 			want: []string{"Every channel is offline"}, not: []string{"No room to receive"}},
+		{name: "more channels than are listed", liquidity: `{"channels":700,"active":700,"can_send_msat":436000000,"can_receive_msat":906000000,
+			"list":[{"peer":"big","active":true,"can_send_msat":387000000,"can_receive_msat":887000000},{"peer":"small","active":true,"can_send_msat":49000000,"can_receive_msat":19000000}]}`,
+			want: []string{`<p class="mut">The first 2 of 700 channels are listed. The totals above count them all.</p>`}},
 		{name: "several channels", liquidity: `{"channels":2,"active":2,"can_send_msat":436000000,"can_receive_msat":906000000,"largest_send_msat":387000000,"largest_receive_msat":887000000,"unsettled_msat":1500000,
 			"list":[{"peer":"big","active":true,"can_send_msat":387000000,"can_receive_msat":887000000},{"peer":"small","active":true,"can_send_msat":49000000,"can_receive_msat":19000000}]}`,
 			want: []string{`<p class="mut">1,500 sats in pending payments.</p>`, "387,000 sats", "49,000 sats"}, not: []string{"online channel", "unsplit", "reserve"}},
@@ -167,13 +173,12 @@ func TestSatsUnit(t *testing.T) {
 // Moving the plumbing to the System page must not hide a fault: whatever
 // stops the service is named on the dashboard until it clears.
 func TestProblems(t *testing.T) {
-	healthy := map[string]any{"lnd_state": "SERVER_ACTIVE", "receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": true,
-		"middleware_registered": true, "spend_expires": "2031-01-02T03:04:05Z"}
+	healthy := map[string]any{"lnd_state": "SERVER_ACTIVE", "receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": true}
 	synced := &lnd.Info{SyncedToChain: true}
 	if got := problems(healthy, nil, synced, nil); len(got) != 0 {
 		t.Errorf("a healthy service reports problems: %q", got)
 	}
-	receiveOnly := map[string]any{"receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": false, "spend_expires": "0001-01-01T00:00:00Z"}
+	receiveOnly := map[string]any{"receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": false}
 	if got := problems(receiveOnly, nil, synced, nil); len(got) != 0 {
 		t.Errorf("receive-only is not a problem: %q", got)
 	}
@@ -190,8 +195,8 @@ func TestProblems(t *testing.T) {
 		// A time that was never set arrives as year 1, not as nothing.
 		{"nothing baked", map[string]any{"receive_expires": "0001-01-01T00:00:00Z"}, nil, synced, nil, []string{"no receive credential yet"}},
 		{"nothing baked, key absent", map[string]any{}, nil, synced, nil, []string{"no receive credential yet"}},
-		{"middleware missing", map[string]any{"receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": true, "spend_expires": "2031-01-02T03:04:05Z"}, nil, synced, nil, []string{"caps check is not registered"}},
-		{"no spend credential", map[string]any{"receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": true, "middleware_registered": true, "spend_expires": "0001-01-01T00:00:00Z"}, nil, synced, nil, []string{"no spend credential yet"}},
+		// Sending on needs nothing else to be in place: the guard pays.
+		{"sending on", map[string]any{"receive_expires": "2031-01-02T03:04:05Z", "sending_enabled": true}, nil, synced, nil, nil},
 		{"lnd unreachable", healthy, nil, nil, errors.New("connection refused"), []string{"LND is not reachable (connection refused)"}},
 		{"not synced", healthy, nil, &lnd.Info{}, nil, []string{"not synced to the chain"}},
 	} {
@@ -210,28 +215,57 @@ func TestProblems(t *testing.T) {
 
 func TestSystemView(t *testing.T) {
 	var guard map[string]any
-	if err := json.Unmarshal([]byte(`{"lnd_state":"SERVER_ACTIVE","admin_macaroon_ok":true,"sending_enabled":true,"middleware_registered":true,
+	if err := json.Unmarshal([]byte(`{"lnd_state":"SERVER_ACTIVE","admin_macaroon_ok":true,"sending_enabled":true,"max_payments_in_flight":48,"pay_wait_seconds":90,
+		"payments_in_flight":[{"payment_hash":"ab12","msat":11000,"at":"2031-01-02T03:04:05Z"},
+			{"payment_hash":"cd34","msat":0,"at":"2031-01-02T03:04:05Z","released":true},
+			{"payment_hash":"ef56","msat":22000,"at":"2031-01-02T03:04:05Z","carried":true}],
 		"receive_expires":"2031-01-02T03:04:05Z","receive_methods":["/lnrpc.Lightning/AddInvoice"],"receive_caveats":["time-before 2031-01-02T03:04:05Z"],
-		"receive_root_key_id":"5507420089548628854","spend_root_key_id":"5507420089566129764",
-		"spend_expires":"0001-01-01T00:00:00Z","spend_methods":["/routerrpc.Router/SendPaymentV2"]}`), &guard); err != nil {
+		"receive_root_key_id":"5507420089548628854"}`), &guard); err != nil {
 		t.Fatal(err)
 	}
 	v := newSystemView(guard)
 	if !v.Receive.Baked || v.Receive.Expires != "2031-01-02 03:04 UTC" || len(v.Receive.Methods) != 1 || len(v.Receive.Caveats) != 1 {
 		t.Errorf("receive credential: %+v", v.Receive)
 	}
-	if v.Spend.Baked || v.Spend.Expires != "" || len(v.Spend.Methods) != 1 {
-		t.Errorf("a spend credential that was never baked shows as baked: %+v", v.Spend)
+	// The id is a string in the status for this reason: as a JSON number it
+	// would arrive here as float64 and lose its last digits.
+	if v.Receive.RootKey != "5507420089548628854" {
+		t.Errorf("root key: %q", v.Receive.RootKey)
 	}
-	// The ids are strings in the status for this reason: as JSON numbers
-	// they would arrive here as float64 and lose their last digits.
-	if v.Receive.RootKey != "5507420089548628854" || v.Spend.RootKey != "5507420089566129764" {
-		t.Errorf("root keys: %q %q", v.Receive.RootKey, v.Spend.RootKey)
+	if len(v.InFlight) != 2 || v.InFlight[0].Hash != "ab12" || v.InFlight[0].Sats != "11" || v.InFlight[0].Since != "2031-01-02 03:04 UTC" || v.InFlight[0].Carried {
+		t.Errorf("payments in flight: %+v", v.InFlight)
 	}
-	if v.LNDState != "SERVER_ACTIVE" || !v.AdminOK || !v.SendingEnabled || !v.Middleware {
+	// One the operator released holds nothing and is listed apart; one from
+	// before the update is marked, for the warning that goes with it.
+	if len(v.Watched) != 1 || v.Watched[0].Hash != "cd34" || !v.Carried || !v.InFlight[1].Carried || v.InFlight[1].Hash != "ef56" {
+		t.Errorf("released: %+v; in flight: %+v; carried %v", v.Watched, v.InFlight, v.Carried)
+	}
+	if v.LNDState != "SERVER_ACTIVE" || !v.AdminOK || !v.SendingEnabled || v.MaxInFlight != 48 || v.PayWaitSeconds != 90 {
 		t.Errorf("view: %+v", v)
 	}
 	if empty := newSystemView(nil); empty.Receive.Baked || empty.AdminOK {
 		t.Errorf("no status at all: %+v", empty)
+	}
+}
+
+// The dashboard's total of balances stops at an end of int64 and does not
+// wrap past it: balances come from stored rows and can be anything.
+func TestTotalAvailableDoesNotWrap(t *testing.T) {
+	for _, c := range []struct {
+		balances []int64
+		want     int64
+	}{
+		{[]int64{1000, 2000, -500}, 2500},
+		{[]int64{math.MaxInt64, math.MaxInt64}, math.MaxInt64},
+		{[]int64{math.MinInt64, math.MinInt64, -1}, math.MinInt64},
+		{[]int64{math.MaxInt64, math.MaxInt64, math.MinInt64, math.MinInt64}, -2},
+	} {
+		m := map[string]store.Balance{}
+		for i, v := range c.balances {
+			m[strconv.Itoa(i)] = store.Balance{Available: v}
+		}
+		if got := totalAvailable(m); got != c.want {
+			t.Errorf("total of %v: %d, want %d", c.balances, got, c.want)
+		}
 	}
 }

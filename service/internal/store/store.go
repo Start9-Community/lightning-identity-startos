@@ -521,6 +521,37 @@ func (s *Store) ListInvoices(identityID string, offset, limit int) ([]*Invoice, 
 	return out, err
 }
 
+// InvoicesSettledShort lists an identity's settled invoices that were
+// credited less than they asked for, in the order ListInvoices gives, of any
+// age. Lightning does not settle an invoice for less than its amount, so
+// there should be none: before 0.1.5:0 a payment between two identities of
+// this node could settle one for the amount of another invoice with the same
+// payment hash (design §17.6), and an operator who released anything on a
+// settled invoice needs to be able to find those.
+func (s *Store) InvoicesSettledShort(identityID string, limit int) ([]*Invoice, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var out []*Invoice
+	err := s.db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bInvByIdent).Cursor()
+		prefix := append([]byte(identityID), 0)
+		inv := tx.Bucket(bInvoices)
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			var i Invoice
+			if err := get(inv, string(k[len(prefix)+8:]), &i); err != nil || !i.SettledShort() {
+				continue
+			}
+			out = append(out, &i)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
 // PendingZaps lists payment hashes whose zap flow is not finished.
 func (s *Store) PendingZaps() ([]string, error) {
 	var out []string
@@ -792,7 +823,7 @@ func (s *Store) listPaymentsBy(index []byte, id string, offset, limit int) ([]*P
 // ConnectionSpent sums a connection's settled and pending payments (amount
 // plus fee, or fee limit while pending) since `since` (zero = all time).
 func (s *Store) ConnectionSpent(connectionID string, since time.Time) (int64, error) {
-	var sum int64
+	var sum amount.Total
 	err := s.db.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bPayByConn).Cursor()
 		prefix := append([]byte(connectionID), 0)
@@ -807,14 +838,16 @@ func (s *Store) ConnectionSpent(connectionID string, since time.Time) (int64, er
 			}
 			switch p.State {
 			case PaymentSettled:
-				sum = amount.Add(sum, amount.Add(p.AmountMsat, p.FeeMsat))
+				sum.Add(p.AmountMsat)
+				sum.Add(p.FeeMsat)
 			case PaymentPending:
-				sum = amount.Add(sum, amount.Add(p.AmountMsat, p.FeeLimitMsat))
+				sum.Add(p.AmountMsat)
+				sum.Add(p.FeeLimitMsat)
 			}
 		}
 		return nil
 	})
-	return sum, err
+	return sum.Int64(), err
 }
 
 // PendingPayments lists payments still pending (for reconciliation).
@@ -885,6 +918,11 @@ func (s *Store) ListAdjustments(identityID string, offset, limit int) ([]*Adjust
 // inside a single read transaction so the parts agree.
 func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 	var b Balance
+	// Each figure is summed whole and brought to int64 once (amount.Total).
+	// Stopping at the ends of int64 on the way can misstate a balance that
+	// fits: a large credit and a large debit, as adjustments stored by an
+	// early version can be, cancel in the true sum and not in a stepped one.
+	var received, sent, inFlight, adjusted amount.Total
 	prefix := append([]byte(identityID), 0)
 	err := s.db.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bInvByIdent).Cursor()
@@ -895,9 +933,9 @@ func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 				continue
 			}
 			if i.AmtPaidMsat > 0 {
-				b.Received = amount.Add(b.Received, i.AmtPaidMsat)
+				received.Add(i.AmtPaidMsat)
 			} else {
-				b.Received = amount.Add(b.Received, i.AmountMsat)
+				received.Add(i.AmountMsat)
 			}
 		}
 		c = tx.Bucket(bPayByIdent).Cursor()
@@ -909,9 +947,11 @@ func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 			}
 			switch p.State {
 			case PaymentSettled:
-				b.Sent = amount.Add(b.Sent, amount.Add(p.AmountMsat, p.FeeMsat))
+				sent.Add(p.AmountMsat)
+				sent.Add(p.FeeMsat)
 			case PaymentPending:
-				b.InFlight = amount.Add(b.InFlight, amount.Add(p.AmountMsat, p.FeeLimitMsat))
+				inFlight.Add(p.AmountMsat)
+				inFlight.Add(p.FeeLimitMsat)
 			}
 		}
 		c = tx.Bucket(bAdjByIdent).Cursor()
@@ -921,12 +961,18 @@ func (s *Store) IdentityBalance(identityID string) (Balance, error) {
 			if err := get(adj, string(k[len(prefix)+8:]), &a); err != nil {
 				continue
 			}
-			b.Adjusted = amount.Add(b.Adjusted, a.AmountMsat)
+			adjusted.Add(a.AmountMsat)
 		}
 		return nil
 	})
-	// None of these sums wraps (amount.Add): a row with an amount no payment
-	// can have counts as far too much, never as less than nothing.
-	b.Available = amount.Sub(amount.Sub(amount.Add(b.Received, b.Adjusted), b.Sent), b.InFlight)
+	// What is available is worked out from the whole figures, and only what
+	// is returned is brought to int64. None of it wraps: a row with an
+	// amount no payment can have counts as far too much, never as less than
+	// nothing.
+	available := received
+	available.Plus(adjusted)
+	available.Minus(sent)
+	available.Minus(inFlight)
+	b.Received, b.Sent, b.InFlight, b.Adjusted, b.Available = received.Int64(), sent.Int64(), inFlight.Int64(), adjusted.Int64(), available.Int64()
 	return b, err
 }

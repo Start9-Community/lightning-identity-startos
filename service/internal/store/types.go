@@ -143,6 +143,13 @@ type Invoice struct {
 	Metadata string `json:"metadata,omitempty"`
 }
 
+// SettledShort reports whether the invoice is settled and was credited less
+// than it asked for. An invoice with no record of what was paid (settled
+// before that was kept) is not counted.
+func (i *Invoice) SettledShort() bool {
+	return i.State == InvoiceSettled && i.AmtPaidMsat > 0 && i.AmtPaidMsat < i.AmountMsat
+}
+
 // Settings are the operator's service-wide Lightning settings, edited in
 // the Admin UI (no restart). See core.DefaultSettings for the defaults.
 type Settings struct {

@@ -83,6 +83,7 @@ type Service struct {
 
 	sendingMu sync.Mutex
 	sending   map[string]bool // payment hashes with a live PayInvoice
+	awaiting  map[string]bool // pending payments already reported as waiting for the operator
 
 	lnd  *lnd.Client
 	node *lnd.Info
@@ -817,14 +818,6 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func statFile(p string) (int64, error) {
-	st, err := os.Stat(p)
-	if err != nil {
-		return 0, err
-	}
-	return st.Size(), nil
-}
-
 // LowerCaps asks the guard to tighten the spending caps (never raise).
 func (s *Service) LowerCaps(ctx context.Context, maxPaymentMsat, max24hMsat int64) (map[string]any, error) {
 	var out map[string]any
@@ -832,7 +825,7 @@ func (s *Service) LowerCaps(ctx context.Context, maxPaymentMsat, max24hMsat int6
 	return out, err
 }
 
-// DisableSending asks the guard to drop the latch and the spend credential.
+// DisableSending asks the guard to drop the latch.
 func (s *Service) DisableSending(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := s.guard.Call(ctx, "disable_sending", nil, &out)

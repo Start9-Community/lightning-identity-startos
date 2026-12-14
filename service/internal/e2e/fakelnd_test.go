@@ -287,20 +287,6 @@ func newFakeLND(t *testing.T, dir string) *fakeLND {
 		}
 		writeJSON(w, map[string]any{"destination": strings.Repeat("cd", 33), "payment_hash": pr.hash, "num_msat": fmt.Sprint(pr.msat), "timestamp": fmt.Sprint(time.Now().Unix()), "expiry": "3600", "description": "fake"})
 	})
-	mux.HandleFunc("/v2/router/send", func(w http.ResponseWriter, r *http.Request) {
-		if f.grpc == nil {
-			refuse(w, r, "cannot accept macaroon with custom caveat, no middleware registered to handle it")
-			return
-		}
-		f.grpc.sendPaymentREST(w, r)
-	})
-	mux.HandleFunc("/v2/router/track/", func(w http.ResponseWriter, r *http.Request) {
-		if f.grpc == nil {
-			refuse(w, r, "cannot accept macaroon with custom caveat, no middleware registered to handle it")
-			return
-		}
-		f.grpc.trackPaymentREST(w, r)
-	})
 	mux.HandleFunc("/v1/invoices/subscribe", func(w http.ResponseWriter, r *http.Request) {
 		if !f.auth(w, r) {
 			return
@@ -402,11 +388,6 @@ func (f *fakeLND) checkMacaroon(h string) (*mac.Macaroon, error) {
 		if err := m.Verify(key, func(c string) error { return nil }, nil); err != nil {
 			return nil, errors.New("verification failed: signature mismatch after caveat verification")
 		}
-		// A custom caveat with no middleware registered is rejected outright,
-		// as LND does.
-		if hasCustomCaveat(&m) && (f.grpc == nil || f.grpc.registered() == "") {
-			return nil, errors.New("cannot accept macaroon with custom caveat, no middleware registered to handle it")
-		}
 	}
 	f.mu.Lock()
 	f.seenMacs = append(f.seenMacs, h)
@@ -414,14 +395,14 @@ func (f *fakeLND) checkMacaroon(h string) (*mac.Macaroon, error) {
 	return &m, nil
 }
 
-// refuse answers the way LND answers a call it will not let through, whether
-// its own macaroon check or a middleware said no: a plain error, which the
-// REST gateway turns into HTTP 500 with gRPC code 2 (not 401 or 403, and not
-// code 7 or 16). A streaming endpoint wraps the object as {"error": {...}}.
+// refuse answers the way LND answers a call its macaroon check will not let
+// through: a plain error, which the REST gateway turns into HTTP 500 with
+// gRPC code 2 (not 401 or 403, and not code 7 or 16). A streaming endpoint
+// wraps the object as {"error": {...}}.
 func refuse(w http.ResponseWriter, r *http.Request, msg string) {
 	obj := map[string]any{"code": 2, "message": msg, "details": []any{}}
 	var body []byte
-	if strings.HasPrefix(r.URL.Path, "/v2/router/") || r.URL.Path == "/v1/invoices/subscribe" {
+	if r.URL.Path == "/v1/invoices/subscribe" {
 		body, _ = json.Marshal(map[string]any{"error": obj})
 	} else {
 		body, _ = json.Marshal(obj)

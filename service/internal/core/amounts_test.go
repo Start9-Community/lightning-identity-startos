@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -136,5 +137,60 @@ func TestLegacyAdjustmentTotalsCanBeCorrectedInSteps(t *testing.T) {
 				t.Fatal("the restored limit did not hold")
 			}
 		})
+	}
+}
+
+// A payment over Lightning and a self-payment are held to the connection's
+// limits by one check. It compares what has been spent with what the budget
+// leaves after this payment, so nothing is added that could wrap, whatever
+// the stored rows come to.
+func TestConnectionLimits(t *testing.T) {
+	s := domainsCore(t, t.TempDir(), "", "https://pay.example")
+	defer s.Close()
+	conn := &store.Connection{ID: "c", IdentityID: "id", MaxPayMsat: 700_000, BudgetMsat: 1_000_000}
+	refusal := func(cost int64, note string) string {
+		t.Helper()
+		err := s.withinConnectionLimits(conn, cost, note)
+		if err == nil {
+			return ""
+		}
+		var budget *ErrBudget
+		if !errors.As(err, &budget) {
+			t.Fatalf("a cost of %d was refused with %T (%v), not a budget error", cost, err, err)
+		}
+		return err.Error()
+	}
+	if got := refusal(700_000, ""); got != "" {
+		t.Fatalf("a payment at the per-payment limit: %s", got)
+	}
+	if got := refusal(700_001, " (with fee reserve)"); !strings.Contains(got, "700001 msat (with fee reserve) exceeds this connection's per-payment limit") {
+		t.Fatalf("a payment over the per-payment limit: %q", got)
+	}
+	spend := func(hash string, p *store.Payment) {
+		t.Helper()
+		p.PaymentHash, p.IdentityID, p.ConnectionID, p.CreatedAt = hash, "id", "c", time.Now().UTC()
+		if err := s.Store().PutPayment(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spend("settled", &store.Payment{AmountMsat: 399_000, FeeMsat: 1_000, State: store.PaymentSettled})
+	if got := refusal(600_000, ""); got != "" {
+		t.Fatalf("a payment that brings the connection exactly to its budget: %s", got)
+	}
+	if got := refusal(600_001, ""); !strings.Contains(got, "would exceed this connection's budget (400000 of 1000000 msat used)") {
+		t.Fatalf("a payment one msat past the budget: %q", got)
+	}
+	// A row with an amount no payment can have: spent reads as the largest
+	// int64, and every payment is refused. Added to a cost it would wrap.
+	spend("absurd", &store.Payment{AmountMsat: math.MaxInt64, FeeLimitMsat: math.MaxInt64, State: store.PaymentPending})
+	for _, cost := range []int64{1, 600_000, 700_000} {
+		if got := refusal(cost, ""); !strings.Contains(got, "would exceed this connection's budget") {
+			t.Fatalf("with an absurd amount pending, a payment of %d msat: %q", cost, got)
+		}
+	}
+	// No budget: only the per-payment limit applies.
+	conn.BudgetMsat = 0
+	if got := refusal(700_000, ""); got != "" {
+		t.Fatalf("with no budget set: %s", got)
 	}
 }

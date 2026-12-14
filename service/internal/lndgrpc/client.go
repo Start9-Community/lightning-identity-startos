@@ -1,7 +1,7 @@
-// Package lndgrpc dials LND's gRPC endpoint. Only the guard uses it: the RPC
-// middleware is a bidirectional stream, and the intercepted messages it
-// carries are serialized protobuf, so the guard needs the generated types
-// either way and the stream belongs on gRPC. Core keeps the REST client.
+// Package lndgrpc dials LND's gRPC endpoint. Only the guard uses it, for the
+// payments it makes: a payment is a stream the guard follows to its end, and
+// the status codes LND answers with are read as gRPC sends them. Core keeps
+// the REST client, and has no code that sends a payment.
 package lndgrpc
 
 import (
@@ -70,4 +70,9 @@ func Dial(ctx context.Context, address, caFile, macaroonHex string) (*Conn, erro
 }
 
 // Close closes the connection.
-func (c *Conn) Close() error { return c.cc.Close() }
+func (c *Conn) Close() error {
+	if c.cc == nil {
+		return nil
+	}
+	return c.cc.Close()
+}

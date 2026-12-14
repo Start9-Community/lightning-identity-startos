@@ -11,8 +11,7 @@ const lnd = sdk.Dependency.required('lnd', {
   },
   // 0.21.6-beta:3 is the first build that exports admin.macaroon on LND's
   // `public` volume (the `admin` tier the guard mounts), so nothing here has
-  // to touch LND's `main` volume, where the seed lives. 0.21 also forces
-  // rpcmiddleware.enable (needed for the guard's spend caps) and issues a
+  // to touch LND's `main` volume, where the seed lives. 0.21 also issues a
   // tls.cert whose SANs cover the bridge address.
   versionRange: '>=0.21.6-beta:3',
   kind: 'running',

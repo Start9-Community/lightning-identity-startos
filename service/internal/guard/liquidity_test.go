@@ -1,9 +1,12 @@
 package guard
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
 )
 
@@ -87,6 +90,43 @@ func TestSummarizeLiquidity(t *testing.T) {
 
 // An alias is free text chosen by the other node's operator, or an error
 // sentence from LND when it has none on record.
+// The status travels as one answer on the guard's socket. With every channel
+// listed it outgrew what the socket carried at about forty channels, and the
+// dashboard was told the guard was not answering. The rows are bounded now,
+// the totals are not, and the largest status there can be fits with room to
+// spare.
+func TestTheStatusFitsOneAnswerWhateverTheNodeHas(t *testing.T) {
+	var chs []lnd.Channel
+	for i := 0; i < 4*MaxListed; i++ {
+		c := ch(strings.Repeat("\u00e9", 40), i%2 == 0, 1_000_000, 2_000_000, 10_000, 10_000)
+		c.RemotePubkey = strings.Repeat("ab", 33)
+		chs = append(chs, c)
+	}
+	l := Summarize(chs, time.Now())
+	if len(l.List) != MaxListed || l.Channels != 4*MaxListed || l.Active != 2*MaxListed || l.CanSendMsat != int64(2*MaxListed)*990_000_000 {
+		t.Fatalf("%d rows of %d channels, %d active, can send %d", len(l.List), l.Channels, l.Active, l.CanSendMsat)
+	}
+	for _, row := range l.List {
+		if !row.Active {
+			t.Fatal("an offline channel is listed while online ones are left out")
+		}
+	}
+	st := Status{ReceiveMethods: ReceiveMethods, NodePubkey: strings.Repeat("ab", 33), LastError: strings.Repeat("x", 2_000), Liquidity: l}
+	for i := 0; i < MaxPaymentsInFlight; i++ {
+		st.PaymentsInFlight = append(st.PaymentsInFlight, PaymentInFlight{Hash: strings.Repeat("cd", 32), Msat: 1 << 50, At: time.Now()})
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > ipc.MaxResponse/2 {
+		t.Fatalf("the largest status is %d bytes; one answer carries %d", len(raw), ipc.MaxResponse)
+	}
+	if len(raw) < ipc.MaxFrame {
+		t.Fatalf("the largest status is only %d bytes: this test no longer shows why an answer may exceed %d", len(raw), ipc.MaxFrame)
+	}
+}
+
 func TestCleanAlias(t *testing.T) {
 	for in, want := range map[string]string{
 		"ACINQ":          "ACINQ",

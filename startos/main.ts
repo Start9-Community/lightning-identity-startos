@@ -45,7 +45,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
       internalPort: lndRestPort,
     })
     .const()
-  // LND's gRPC, TLS passthrough, for the guard's middleware stream only.
+  // LND's gRPC, TLS passthrough, for the guard only: it makes payments
+  // over it.
   const lndGrpc = await sdk.host
     .getBridgeAddress(effects, {
       packageId: 'lnd',
@@ -172,8 +173,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
         ready: {
           display: i18n('Credentials'),
-          // What is baked, and whether sending is off, on, or authorized
-          // but not working: see credentials.ts.
+          // Whether the receive credential is baked, and whether sending
+          // is off or on: see credentials.ts.
           fn: () => credentialsHealth(),
           gracePeriod: 60_000,
         },

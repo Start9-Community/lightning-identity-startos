@@ -22,12 +22,22 @@ export const isDomainName = (s: string) =>
   s.length > 0 && s.length <= 253 && domainName.test(s)
 
 /**
- * The domains of the Public interface, sorted by name: domain names served
- * over TLS. Only those work, because a wallet on the other side of the
- * world has to fetch the address over HTTPS; Tor and .local names cannot be
- * resolved by the wallets paying. `.const()` on
- * this restarts the service when a domain is added or removed, which is how
- * core learns of it.
+ * The domains of the Public interface, sorted by name: the domain names the
+ * operator added to it as public domains, served over TLS. Only those work,
+ * because a wallet on the other side of the world has to fetch the address
+ * over HTTPS; Tor and .local names cannot be resolved by the wallets paying,
+ * and neither can a private domain, which is a name for the LAN or a VPN.
+ *
+ * StartOS calls both sorts "domain", so the sort is checked here and not
+ * left to the filter. From StartOS 0.4.3 the OS also lists `startos.internal`
+ * on every interface, as a private domain: it is the name other services on
+ * the server reach this one by, over the bridge. The SDK this package is
+ * built with does not yet count it as a bridge address, so `nonLocal` lets
+ * it through. It is nobody's public domain. Re-check this when the SDK
+ * moves to 5.0, whose `nonLocal` drops that name itself (UPDATING.md).
+ *
+ * `.const()` on this restarts the service when a domain is added or
+ * removed, which is how core learns of it.
  */
 export const publicDomains = (effects: T.Effects) =>
   sdk.host.getOwn(effects, publicHostId, (host): PublicDomain[] => {
@@ -42,7 +52,7 @@ export const publicDomains = (effects: T.Effects) =>
     for (const h of address
       .filter({ kind: 'domain' })
       .format('hostname-info')) {
-      if (!h.ssl) continue
+      if (!h.ssl || h.metadata.kind !== 'public-domain') continue
       const domain = h.hostname.toLowerCase()
       if (isDomainName(domain) && !urls.has(domain))
         urls.set(domain, address.toUrl(h))

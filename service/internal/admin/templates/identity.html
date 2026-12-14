@@ -69,8 +69,11 @@
 </div>
 
 <div class="card"><h2>Recent invoices</h2>
+{{if .SettledShort}}<p class="warn">Settled for less than the invoice asked. A Lightning payment cannot do that. Before version 0.1.5:0, an app connected to another identity on this node could settle an invoice this way for a tiny amount, and the invoice was still reported as paid in full. If you handed anything over when one of these was reported paid, check it against what was received.</p>
+<table><tr><th>Created</th><th>Invoice</th><th>Received</th><th>Payment hash</th></tr>
+{{range .SettledShort}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}</td><td class="bad">{{exactsats .AmtPaidMsat}}</td><td>{{template "hash" .PaymentHash}}</td></tr>{{end}}</table>{{end}}
 {{if .Invoices}}<table><tr><th>Created</th><th>Amount</th><th>Source</th><th>State</th><th>Comment</th><th>Receipt</th><th>Payment hash</th></tr>
-{{range .Invoices}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}</td><td>{{.Source}}</td><td>{{if eq .State "settled"}}<span class="ok">settled</span>{{else}}{{.State}}{{end}}</td><td>{{.Comment}}</td><td>{{if .ReceiptID}}{{len .ReceiptRelays}} relays{{else if .ZapRequest}}pending{{else}}—{{end}}</td><td>{{template "hash" .PaymentHash}}</td></tr>{{end}}</table>
+{{range .Invoices}}<tr><td>{{ago .CreatedAt}}</td><td>{{msat .AmountMsat}}{{with received .}} <span class="mut">(received {{.}})</span>{{end}}</td><td>{{.Source}}</td><td>{{if eq .State "settled"}}<span class="ok">settled</span>{{else}}{{.State}}{{end}}</td><td>{{.Comment}}</td><td>{{if .ReceiptID}}{{len .ReceiptRelays}} relays{{else if .ZapRequest}}pending{{else}}—{{end}}</td><td>{{template "hash" .PaymentHash}}</td></tr>{{end}}</table>
 {{else}}<p class="mut">Nothing yet.</p>{{end}}
 </div>
 {{template "foot" .}}

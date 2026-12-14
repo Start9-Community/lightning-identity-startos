@@ -1,8 +1,9 @@
-// Package guard is the credential broker. It is the only process that ever
-// reads admin.macaroon; it bakes the narrow, short-lived credentials the core
-// runs on, renews them before they expire, registers the RPC middleware that
-// caps spending inside LND's request path, and answers status questions over a
-// unix socket. It listens on no TCP port.
+// Package guard is the credential broker and the only payer. It is the only
+// process that ever reads admin.macaroon; it bakes the narrow, short-lived
+// credential the core runs on and renews it before it expires; it makes every
+// payment itself, inside the caps the operator authorized, when core asks over
+// a unix socket; and it answers status questions over the same socket. It
+// listens on no TCP port.
 package guard
 
 import (
@@ -15,14 +16,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/lndgrpc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/macaroon"
 )
 
@@ -41,6 +42,9 @@ var ReceiveMethods = []string{
 	// cannot also be paid over Lightning. Cancel-only; it cannot settle or
 	// create anything. (Added 2026-10-21; design §6.5.)
 	"/invoicesrpc.Invoices/CancelInvoice",
+	// Core decodes an invoice before it asks the guard to pay it, for its
+	// own balance and budget checks. A pure function of its input.
+	"/lnrpc.Lightning/DecodePayReq",
 }
 
 // Credential lifetimes. Renewal runs well inside the validity window so a
@@ -53,34 +57,33 @@ const (
 )
 
 // credentialProbeTimeout bounds the question "does LND still accept this
-// credential". The spend credential can only be tried on a streaming call,
-// which has no timeout of its own, and the renewal pass that asks runs on
-// the guard's one loop: without a bound, a connection that opened and then
-// said nothing would stop authorization polling, renewal and the deletion of
-// a spend key that is owed (review of #2, 2026-11-29). A var so a test need
-// not wait it out.
+// credential". The renewal pass that asks runs on the guard's one loop:
+// without a bound, a connection that opened and then said nothing would stop
+// authorization polling and renewal (review of #2, 2026-11-29). A var so a
+// test need not wait it out.
 var credentialProbeTimeout = 15 * time.Second
 
-// The LND root keys the two credentials are baked under. LND signs every
+// The LND root key the receive credential is baked under. LND signs every
 // macaroon it issues by itself (admin, invoice, readonly) with root key 0,
 // and the only way to revoke one of those is to regenerate them all. A
 // macaroon baked under another id is revoked by deleting that id, which
-// touches nothing else on the node. So each credential gets a key of its own:
+// touches nothing else on the node. So the credential gets a key of its own,
+// deleted when the guard starts, before it bakes: whatever this service
+// issued in an earlier run stops working, and Rebake Credentials (a restart)
+// is a revocation as well as a renewal.
 //
-//   - both are deleted when the guard starts, before it bakes: whatever this
-//     service issued in an earlier run stops working, and Rebake Credentials
-//     (a restart) is a revocation as well as a renewal;
-//   - the spend key is deleted again whenever sending is turned off, so a
-//     copy of the spend credential is dead at LND itself, not only at the
-//     guard's middleware.
+// Versions before 0.2.0:0 also gave core a spend credential, under a second
+// key. Nothing is baked under that one any more. The guard still deletes it
+// at every start, so that a spend credential left from such a version is
+// dead at LND whatever became of its file.
 //
 // The ids are the ASCII bytes of "LnIdRecv" and "LnIdSpnd" read as a
 // big-endian number: fixed, so the guard needs no record of what it baked,
 // and not a value another program would arrive at by counting from 1.
 // `lncli listmacaroonids` shows them in decimal.
 const (
-	ReceiveRootKeyID uint64 = 0x4c6e496452656376 // 5507420089548628854
-	SpendRootKeyID   uint64 = 0x4c6e496453706e64 // 5507420089566129764
+	ReceiveRootKeyID      uint64 = 0x4c6e496452656376 // 5507420089548628854
+	RetiredSpendRootKeyID uint64 = 0x4c6e496453706e64 // 5507420089566129764
 )
 
 // AuthPoll is how often the guard looks for a new authorization file. A
@@ -99,7 +102,7 @@ type Config struct {
 	// macaroons cannot be picked up by re-reading, so the guard exits and
 	// is restarted by the runtime, which reads the new file.
 	AdminMacaroonHex string
-	CredentialsDir   string // where recv/spend.macaroon and status.json are written
+	CredentialsDir   string // where recv.macaroon and status.json are written
 	StateDir         string // guard-private state (latch, caps, authorizations)
 	SocketPath       string
 	AllowedUIDs      []uint32 // peers that may call the socket (core)
@@ -108,11 +111,19 @@ type Config struct {
 	// Exit replaces os.Exit, for tests.
 	Exit func(code int)
 	// LookupEvery is how often the guard asks LND what became of the
-	// payments it holds reservations for, and LookupAfter how old a
-	// reservation must be before it is asked about without a reason to
-	// doubt it. Zero means a minute each.
+	// payments it holds reservations for, and LookupAfter how long after
+	// LND was first seen to have nothing of a payment it must be seen so
+	// again before that is believed. Zero means a minute each.
 	LookupEvery time.Duration
 	LookupAfter time.Duration
+
+	// PayWait is how long a `pay` request waits for LND's verdict before it
+	// is answered "in flight", and MaxPaymentsInFlight how many payments
+	// the guard has unresolved at once, one more being refused, where the
+	// operator has set neither with Configure Sending. Zero means
+	// DefaultPayWait and DefaultPaymentsInFlight.
+	PayWait             time.Duration
+	MaxPaymentsInFlight int
 }
 
 // Status is what the guard reports about itself; the same document is written
@@ -126,10 +137,9 @@ type Status struct {
 	LastError       string    `json:"last_error,omitempty"`
 	LastErrorAt     time.Time `json:"last_error_at,omitempty"`
 
-	// The LND root keys the credentials are baked under, in decimal as
-	// `lncli listmacaroonids` prints them.
+	// The LND root key the receive credential is baked under, in decimal as
+	// `lncli listmacaroonids` prints it.
 	ReceiveRootKeyID string `json:"receive_root_key_id"`
-	SpendRootKeyID   string `json:"spend_root_key_id"`
 
 	ReceiveBakedAt time.Time `json:"receive_baked_at,omitempty"`
 	ReceiveExpires time.Time `json:"receive_expires,omitempty"`
@@ -137,16 +147,33 @@ type Status struct {
 	ReceiveMethods []string  `json:"receive_methods"`
 
 	// SendingEnabled reports applied policy, independent of LND and credential availability.
-	SendingEnabled       bool      `json:"sending_enabled"`
-	MiddlewareRegistered bool      `json:"middleware_registered"`
-	MaxPaymentMsat       int64     `json:"max_payment_msat"`
-	Max24hMsat           int64     `json:"max_24h_msat"`
-	Spent24hMsat         int64     `json:"spent_24h_msat"`
-	ReservedMsat         int64     `json:"reserved_msat"`
-	SpendBakedAt         time.Time `json:"spend_baked_at,omitempty"`
-	SpendExpires         time.Time `json:"spend_expires,omitempty"`
-	SpendCaveats         []string  `json:"spend_caveats,omitempty"`
-	SpendMethods         []string  `json:"spend_methods"`
+	SendingEnabled bool  `json:"sending_enabled"`
+	MaxPaymentMsat int64 `json:"max_payment_msat"`
+	Max24hMsat     int64 `json:"max_24h_msat"`
+	// SendingConfigured: the operator has asked something of this guard at
+	// some time, so sending off and caps of zero are what they chose and
+	// not merely what a new guard starts with. The Configure Sending form
+	// opens on what is in force only then, and on its defaults otherwise.
+	SendingConfigured bool  `json:"sending_configured"`
+	Spent24hMsat      int64 `json:"spent_24h_msat"`
+	ReservedMsat      int64 `json:"reserved_msat"`
+	// PaymentsInFlight are the payments the guard is making and has not
+	// seen the end of: what ReservedMsat is made of.
+	PaymentsInFlight []PaymentInFlight `json:"payments_in_flight,omitempty"`
+	// The two limits in force (see Config.PayWait).
+	PayWaitSeconds      int `json:"pay_wait_seconds"`
+	MaxPaymentsInFlight int `json:"max_payments_in_flight"`
+	// PaymentsSince is where the guard's record of the
+	// payments it made begins.
+	PaymentsSince time.Time `json:"payments_since"`
+	// LastRelease is what became of the operator's last request to release
+	// a payment's reservation (release.go).
+	LastRelease *ReleaseOutcome `json:"last_release,omitempty"`
+	// Unresolved are reservations counted as spent without a terminal verdict.
+	Unresolved []PaymentInFlight `json:"payments_unresolved,omitempty"`
+	// PaidAfterRelease is the last payment the node paid after the operator
+	// had released it, if there has been one since the guard started.
+	PaidAfterRelease *ReleaseOutcome `json:"paid_after_release,omitempty"`
 
 	// Liquidity is filled in on a status request only; it is not part of
 	// status.json. See liquidity.go.
@@ -160,28 +187,36 @@ type Guard struct {
 	mu     sync.Mutex
 	status Status
 	kick   chan struct{}
-	// registeredAt is when the middleware last registered (Unix ns).
-	registeredAt atomic.Int64
 
-	stateMu      sync.Mutex
-	state        State
-	reservations map[uint64]*reservation
-	// held counts the reservations that have been moved out of LND's range
-	// of request ids (heldIDBase), each to an id nothing else will use.
-	held uint64
-	// spendRevokeOwed: sending has been turned off since the spend root
-	// key was last deleted at LND, so it must be deleted before anything
-	// else is baked under it. Not persisted: a restart deletes both keys.
-	spendRevokeOwed bool
+	stateMu sync.Mutex
+	state   State
+	// payments are those the guard is making (pay.go), by payment hash:
+	// each a reservation against the 24-hour window until LND says how it
+	// ended.
+	payments       map[string]*payment
+	attemptLookups map[string]chan struct{}
+	// quiet is, by payment hash, since when LND's record of a payment that
+	// has not ended has stood as it stands, with no HTLC out (release.go).
+	// It is this process's own observation and is not written down.
+	quiet map[string]*quiet
+	// paidAfterRelease is news of a released payment the node then paid,
+	// for the status document.
+	paidAfterRelease *ReleaseOutcome
+
+	connMu sync.Mutex
+	conn   *lndgrpc.Conn   // the guard's own connection, for paying
+	life   context.Context // Run's context
 
 	liqMu sync.Mutex
 	liq   *Liquidity
 
 	// keysRotated: the root keys of an earlier run have been deleted, so
-	// this process may bake. Touched only by ensure (one goroutine). The
-	// other half of the bookkeeping, state.go's spendRevokeOwed, is set
-	// from other goroutines and lives under stateMu.
+	// this process may bake. Touched only by ensure (one goroutine).
 	keysRotated bool
+	// releaseWaiting is the id of a release request that is waiting for
+	// LND to be reachable, so that the wait is logged once. Touched only by
+	// applyRelease (the same goroutine).
+	releaseWaiting string
 }
 
 // New validates the configuration and returns a Guard ready to Run.
@@ -195,37 +230,79 @@ func New(cfg Config) (*Guard, error) {
 	if cfg.LookupAfter <= 0 {
 		cfg.LookupAfter = time.Minute
 	}
+	if cfg.PayWait <= 0 {
+		cfg.PayWait = DefaultPayWait
+	}
+	if cfg.MaxPaymentsInFlight <= 0 {
+		cfg.MaxPaymentsInFlight = DefaultPaymentsInFlight
+	}
 	for _, d := range []string{cfg.CredentialsDir, cfg.StateDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			return nil, err
 		}
 	}
-	g := &Guard{cfg: cfg, log: cfg.Log, kick: make(chan struct{}, 1), reservations: map[uint64]*reservation{}}
+	g := &Guard{
+		cfg: cfg, log: cfg.Log, kick: make(chan struct{}, 1),
+		payments: map[string]*payment{}, attemptLookups: map[string]chan struct{}{}, quiet: map[string]*quiet{},
+	}
 	g.status.ReceiveMethods = ReceiveMethods
-	g.status.SpendMethods = SpendMethods
 	g.status.ReceiveRootKeyID = strconv.FormatUint(ReceiveRootKeyID, 10)
-	g.status.SpendRootKeyID = strconv.FormatUint(SpendRootKeyID, 10)
 	if err := g.loadState(); err != nil {
 		return nil, err
 	}
+	// What was just read may have been an earlier version's, and is this
+	// version's from here on; and a guard that has never run marks where
+	// its record of payments begins. Both are written down now. If they
+	// cannot be, the guard still runs: it refuses to pay for as long as it
+	// cannot write, and a later start marks a later beginning, which errs
+	// on the side of asking the operator.
+	g.stateMu.Lock()
+	if g.state.Since.IsZero() {
+		g.state.Since = time.Now().UTC()
+	}
+	if err := g.saveStateLocked(); err != nil {
+		g.log.Error("guard: cannot write state", "err", err)
+	}
+	g.stateMu.Unlock()
 	g.refreshSpendStatus()
 	return g, nil
 }
 
-// Run bakes, renews, serves the middleware and the socket until ctx ends.
+// Run bakes, renews, pays and serves the socket until ctx ends.
 func (g *Guard) Run(ctx context.Context) error {
+	// Versions before 0.2.0:0 gave core a spend credential. Its file goes
+	// at once, whether or not LND can be reached; its root key is deleted
+	// at LND with the first renewal pass (rotateRootKeys), which is what
+	// ends any copy of it.
+	_ = os.Remove(filepath.Join(g.cfg.CredentialsDir, "spend.macaroon"))
+	g.connMu.Lock()
+	g.life = ctx
+	g.connMu.Unlock()
 	srv := &ipc.Server{
 		Path:        g.cfg.SocketPath,
 		AllowedUIDs: g.cfg.AllowedUIDs,
 		Handler:     g.handle,
 		Log:         g.log,
+		// A `pay` is answered when LND gives its verdict or the wait is
+		// up, whichever the operator has set it to.
+		TimeoutFor: func(typ string) time.Duration {
+			if typ == "pay" {
+				return g.payWait() + 10*time.Second
+			}
+			return 0
+		},
+		IdleTimeout: 2 * (max(MaxPayWait, g.cfg.PayWait) + 10*time.Second),
+		// Every payment in flight may have a caller waiting on it, on one
+		// connection, with room left for the questions asked meanwhile.
+		MaxInFlight: max(MaxPaymentsInFlight, g.cfg.MaxPaymentsInFlight) + 32,
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe(ctx) }()
 	if g.cfg.LNDGRPCAddress != "" {
-		go g.runMiddleware(ctx)
-	} else {
-		g.log.Warn("guard: no LND gRPC address; the spend middleware cannot register, sending stays off")
+		go g.runPayments(ctx)
+	}
+	if g.cfg.LNDGRPCAddress == "" {
+		g.log.Warn("guard: no LND gRPC address; nothing can be paid")
 	}
 
 	ticker := time.NewTicker(RenewInterval)
@@ -244,6 +321,7 @@ func (g *Guard) Run(ctx context.Context) error {
 			g.ensure(ctx)
 		case <-auth.C:
 			g.applyAuthorization()
+			g.applyRelease(ctx)
 		case <-g.kick:
 			g.ensure(ctx)
 		}
@@ -280,6 +358,20 @@ func (g *Guard) handle(ctx context.Context, req ipc.Request) (any, error) {
 			return nil, err
 		}
 		return g.snapshot(), nil
+	case "pay":
+		var p PayRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return nil, errors.New("bad request")
+		}
+		return g.Pay(ctx, p), nil
+	case "payment":
+		var p struct {
+			PaymentHash string `json:"payment_hash"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return nil, errors.New("bad request")
+		}
+		return g.Payment(p.PaymentHash), nil
 	default:
 		return nil, fmt.Errorf("unknown request %q", req.Type)
 	}
@@ -294,22 +386,43 @@ func (g *Guard) snapshot() Status {
 
 // refreshSpendStatus copies the policy numbers into the status document.
 func (g *Guard) refreshSpendStatus() {
-	now := time.Now()
 	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	now := time.Now()
 	enabled, maxP, max24, spent, reserved := g.state.SendingEnabled, g.state.MaxPaymentMsat, g.state.Max24hMsat, g.spentLocked(now), g.reservedLocked()
-	g.stateMu.Unlock()
+	wait, most, since := g.payWaitLocked(), g.maxPaymentsInFlightLocked(), g.recordSinceLocked(now)
+	configured := enabled || maxP > 0 || max24 > 0 || len(g.state.Applied) > 0
+	var inFlight []PaymentInFlight
+	for _, p := range g.payments {
+		inFlight = append(inFlight, PaymentInFlight{Hash: p.hash, Msat: p.msat, At: p.at, Released: p.released, Carried: p.carried && !p.released})
+	}
+	var unresolved []PaymentInFlight
+	for h, o := range g.state.Outcomes {
+		if o.Result.Status == PayUnresolved {
+			unresolved = append(unresolved, PaymentInFlight{Hash: h, Msat: o.HeldMsat, At: o.At})
+		}
+	}
+	news := g.paidAfterRelease
+	g.paidAfterRelease = nil
+	sort.Slice(unresolved, func(i, j int) bool { return unresolved[i].At.Before(unresolved[j].At) })
+	sort.Slice(inFlight, func(i, j int) bool { return inFlight[i].At.Before(inFlight[j].At) })
 	g.update(func(s *Status) {
 		s.SendingEnabled, s.MaxPaymentMsat, s.Max24hMsat, s.Spent24hMsat, s.ReservedMsat = enabled, maxP, max24, spent, reserved
+		s.SendingConfigured = configured
+		s.PaymentsInFlight, s.Unresolved = inFlight, unresolved
+		s.PayWaitSeconds, s.MaxPaymentsInFlight, s.PaymentsSince = int(wait/time.Second), most, since
+		if news != nil {
+			s.PaidAfterRelease = news
+		}
 	})
 }
 
 func (g *Guard) update(fn func(*Status)) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	fn(&g.status)
 	g.status.UpdatedAt = time.Now().UTC()
-	snap := g.status
-	g.mu.Unlock()
-	b, _ := json.MarshalIndent(snap, "", "  ")
+	b, _ := json.MarshalIndent(g.status, "", "  ")
 	_ = writeAtomic(filepath.Join(g.cfg.CredentialsDir, "status.json"), b, 0o644)
 }
 
@@ -363,13 +476,11 @@ func (g *Guard) ensure(ctx context.Context) {
 	}
 
 	// Revocation comes before anything is baked, and before anything that
-	// can fail for another reason: the keys of an earlier run first, then
-	// the spend key if sending has been turned off since.
+	// can fail for another reason.
 	if !g.rotateRootKeys(ctx, cli) {
 		g.retrySoon()
 		return
 	}
-	spendKeyClean := g.revokeSpendKeyIfOwed(ctx, cli)
 
 	st := g.snapshot()
 	if st.ReceiveExpires.IsZero() || time.Until(st.ReceiveExpires) <= RenewBefore || !fileExists(g.receivePath()) || g.receiveRefused(ctx) {
@@ -379,14 +490,7 @@ func (g *Guard) ensure(ctx context.Context) {
 			return
 		}
 	}
-	if !spendKeyClean {
-		// Sending was turned off and the spend key is still there. Nothing
-		// is baked under it until it has been deleted, even if sending has
-		// been turned on again since.
-		g.retrySoon()
-		return
-	}
-	if g.ensureSpend(ctx, cli, st) {
+	{
 		// A pass that got this far found nothing wrong, so whatever an
 		// earlier pass reported is over. Without this a failure that
 		// cleared by itself (LND restarting, one refused deletion) stayed
@@ -401,56 +505,17 @@ func (g *Guard) ensure(ctx context.Context) {
 	}
 }
 
-// ensureSpend bakes or drops the spend credential according to the latch.
-// It exists only while sending is on AND the middleware is registered: a
-// credential whose caveat nobody serves is dead on arrival, but baking it
-// anyway would make "sending on, middleware down" look like a bake failure.
-// It reports whether the pass ended without a failure.
-func (g *Guard) ensureSpend(ctx context.Context, cli *lnd.Client, st Status) bool {
-	g.stateMu.Lock()
-	enabled, nonce := g.state.SendingEnabled, g.state.Nonce
-	g.stateMu.Unlock()
-	if !enabled {
-		if fileExists(g.spendPath()) {
-			g.dropSpendCredential()
-		}
-		return true
-	}
-	if !st.MiddlewareRegistered {
-		g.log.Info("guard: sending is enabled but the middleware is not registered yet; spend credential waits")
-		return true
-	}
-	fresh := !st.SpendExpires.IsZero() && time.Until(st.SpendExpires) > RenewBefore && fileExists(g.spendPath())
-	sameNonce := false
-	for _, c := range st.SpendCaveats {
-		if c == macaroon.CustomCaveat(MiddlewareName, nonce) {
-			sameNonce = true
-		}
-	}
-	if fresh && sameNonce && !g.spendRefused(ctx) {
-		return true
-	}
-	if err := g.bakeSpend(ctx, cli, nonce); err != nil {
-		g.fail(fmt.Errorf("bake spend credential: %w", err))
-		g.retrySoon()
-		return false
-	}
-	return true
-}
-
 // adminRejected is what the guard does when LND refuses admin.macaroon: the
 // node rotated its root keys (its Revoke Macaroons action). With a file path
 // the next read picks the new file up. With the macaroon held in memory,
 // which is how the package runs it, only a restart can, so the guard exits
 // and the runtime starts it again as root to read the new file.
 //
-// It is called from the two places that use the admin macaroon: the renewal
-// pass, and the middleware registration. The second matters because it is
-// the one that notices at once: LND restarts when it rotates, the middleware
-// stream breaks, and the guard is refused when it registers again a few
-// seconds later. The renewal pass alone would have found out at its next
-// hourly tick, and until then nothing in the service could reach LND (found
-// on a node, 2026-11-28).
+// It is called from the renewal pass, which runs hourly and whenever it is
+// woken. Left to the hour, nothing in the service could reach LND until then
+// (found on a node, 2026-11-28), so two things wake it: core, when LND
+// refuses the credential core holds (the same rotation killed it), and the
+// guard's own calls for a payment, when LND refuses them (adminRefused).
 func (g *Guard) adminRejected(ctx context.Context, err error) {
 	g.fail(fmt.Errorf("admin macaroon rejected (rotated?): %w", err))
 	if g.cfg.AdminMacaroonHex == "" {
@@ -483,25 +548,6 @@ func (g *Guard) receiveRefused(ctx context.Context) bool {
 	return false
 }
 
-// spendRefused is the same question for the spend credential, asked with the
-// one harmless call it allows: looking up a payment that does not exist. It
-// is only asked while the middleware is registered, since without it LND
-// refuses the credential for that reason alone.
-func (g *Guard) spendRefused(ctx context.Context) bool {
-	probe, err := lnd.New(g.cfg.LNDRestURL, g.cfg.LNDCAFile, g.spendPath())
-	if err != nil {
-		return false
-	}
-	// No answer in time is not a refusal: the credential is left alone.
-	ctx, cancel := context.WithTimeout(ctx, credentialProbeTimeout)
-	defer cancel()
-	if _, err := probe.TrackPayment(ctx, strings.Repeat("00", 32)); lnd.IsPermissionDenied(err) && !strings.Contains(err.Error(), "guard:") {
-		g.log.Warn("guard: LND refuses the spend credential; baking another", "err", err)
-		return true
-	}
-	return false
-}
-
 // rotateRootKeys deletes both root keys, once per run of the guard, so that
 // every credential baked by an earlier run is dead before this one bakes its
 // own. Nothing is baked until it has succeeded: baking first would put the
@@ -514,7 +560,7 @@ func (g *Guard) rotateRootKeys(ctx context.Context, cli *lnd.Client) bool {
 	for _, k := range []struct {
 		name string
 		id   uint64
-	}{{"receive", ReceiveRootKeyID}, {"spend", SpendRootKeyID}} {
+	}{{"receive", ReceiveRootKeyID}, {"spend", RetiredSpendRootKeyID}} {
 		existed, err := cli.DeleteMacaroonID(ctx, k.id)
 		if err != nil {
 			g.fail(fmt.Errorf("revoke the earlier %s credentials (delete LND root key %d): %w", k.name, k.id, err))
@@ -522,42 +568,7 @@ func (g *Guard) rotateRootKeys(ctx context.Context, cli *lnd.Client) bool {
 		}
 		g.log.Info("guard: starting clean, LND root key for "+k.name+" credentials deleted", "root_key_id", k.id, "existed", existed)
 	}
-	g.stateMu.Lock()
-	g.spendRevokeOwed = false // just done
-	g.stateMu.Unlock()
 	g.keysRotated = true
-	return true
-}
-
-// revokeSpendKeyIfOwed deletes the spend root key if sending has been turned
-// off since the key was last deleted. The latch already refuses every spend
-// at the middleware, and the credential file is already gone; this makes LND
-// itself refuse any copy of the credential, and it is the part that holds if
-// the middleware ever does not. It reports whether the key is clean: false
-// means the deletion is still owed and nothing may be baked under the key.
-func (g *Guard) revokeSpendKeyIfOwed(ctx context.Context, cli *lnd.Client) bool {
-	// Taken before the call, not cleared after it: if sending is turned
-	// off again while LND is answering, that one is owed separately.
-	g.stateMu.Lock()
-	owed := g.spendRevokeOwed
-	g.spendRevokeOwed = false
-	g.stateMu.Unlock()
-	if !owed {
-		return true
-	}
-	existed, err := cli.DeleteMacaroonID(ctx, SpendRootKeyID)
-	if err != nil {
-		g.stateMu.Lock()
-		g.spendRevokeOwed = true
-		g.stateMu.Unlock()
-		g.fail(fmt.Errorf("revoke the spend credential (delete LND root key %d): %w", SpendRootKeyID, err))
-		return false
-	}
-	// Whatever is on disk was baked under the key that is gone. If sending
-	// has been turned on again in the meantime, this is what makes the
-	// guard bake a new one rather than keep a file LND no longer accepts.
-	g.dropSpendCredential()
-	g.log.Info("guard: sending was turned off; spend root key deleted", "root_key_id", SpendRootKeyID, "existed", existed)
 	return true
 }
 
@@ -572,7 +583,6 @@ func (g *Guard) retrySoon() {
 }
 
 func (g *Guard) receivePath() string { return filepath.Join(g.cfg.CredentialsDir, "recv.macaroon") }
-func (g *Guard) spendPath() string   { return filepath.Join(g.cfg.CredentialsDir, "spend.macaroon") }
 
 func (g *Guard) baseCaveats(expires time.Time) []string {
 	caveats := []string{macaroon.TimeBeforeCaveat(expires)}
@@ -613,33 +623,6 @@ func (g *Guard) bakeReceive(ctx context.Context, cli *lnd.Client) error {
 		s.ReceiveExpires = expires.UTC()
 		s.ReceiveCaveats = caveats
 		s.LastError = ""
-	})
-	return nil
-}
-
-func (g *Guard) bakeSpend(ctx context.Context, cli *lnd.Client, nonce string) error {
-	if nonce == "" {
-		return errors.New("no sending nonce; authorize sending first")
-	}
-	baked, err := cli.BakeMacaroon(ctx, SpendRootKeyID, lnd.URIPermissions(SpendMethods...))
-	if err != nil {
-		return err
-	}
-	expires := time.Now().Add(Validity)
-	caveats := append(g.baseCaveats(expires), macaroon.CustomCaveat(MiddlewareName, nonce))
-	hardened, err := macaroon.AddCaveats(baked, caveats...)
-	if err != nil {
-		return err
-	}
-	raw, _ := hex.DecodeString(hardened)
-	if err := writeAtomic(g.spendPath(), raw, 0o644); err != nil {
-		return err
-	}
-	g.log.Info("guard: spend credential baked", "expires", expires.UTC().Format(time.RFC3339), "caveats", caveats)
-	g.update(func(s *Status) {
-		s.SpendBakedAt = time.Now().UTC()
-		s.SpendExpires = expires.UTC()
-		s.SpendCaveats = caveats
 	})
 	return nil
 }

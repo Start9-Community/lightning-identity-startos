@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,18 +16,18 @@ import (
 
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/core"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/guard"
-	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnd"
-	"github.com/Start9-Community/lightning-identity-startos/service/internal/macaroon"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/guardapi"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/nwc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/store"
 )
 
-// TestSendingEndToEnd proves milestone 2's properties against the fake LND:
-// no spend credential without the latch; the credential carries the custom
-// caveat; a payment within caps succeeds and is ledgered on both sides; the
-// guard — not core — refuses an over-cap payment and the 24-hour window; a
-// core that ignores its own budget is still capped; a connection budget is
-// refused by core; disabling drops the credential.
+// TestSendingEndToEnd proves the sending properties against the fake LND:
+// nothing is paid without the latch, and core never holds a credential that
+// could pay; a payment within caps succeeds and is ledgered on both sides;
+// the guard — not core — refuses an over-cap payment and the 24-hour window;
+// a core that ignores its own budget is still capped; a connection budget is
+// refused by core; disabling stops payments at the guard itself.
 func TestSendingEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("e2e")
@@ -73,7 +72,6 @@ func TestSendingEndToEnd(t *testing.T) {
 		st, err := os.Stat(filepath.Join(credDir, "recv.macaroon"))
 		return err == nil && st.Size() > 0
 	})
-	waitFor(t, "middleware registered", 10*time.Second, func() bool { return grpcFake.registered() == guard.MiddlewareName })
 
 	// ---- core ----
 	svc, err := core.New(core.Config{
@@ -111,12 +109,41 @@ func TestSendingEndToEnd(t *testing.T) {
 		return "", string(res)
 	}
 
-	// 1. No latch, no credential, pay_invoice is RESTRICTED.
-	if _, err := os.Stat(filepath.Join(credDir, "spend.macaroon")); err == nil {
-		t.Fatal("spend credential must not exist before authorization")
+	// askGuard is what anything running as core could do: ask the guard
+	// directly, past every check core makes.
+	askGuard := func(typ string, params any) guardapi.PayResult {
+		t.Helper()
+		c := &ipc.Client{Path: svc.Config().GuardSocket, Timeout: 5 * time.Second}
+		defer c.Close()
+		var res guardapi.PayResult
+		if err := c.Call(ctx, typ, params, &res); err != nil {
+			t.Fatalf("guard %s: %v", typ, err)
+		}
+		return res
 	}
+	// noSpendCredential: in no state of this test does core's credentials
+	// directory hold anything but the receive credential and the status.
+	noSpendCredential := func(when string) {
+		t.Helper()
+		entries, err := os.ReadDir(credDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != "recv.macaroon" && e.Name() != "status.json" {
+				t.Fatalf("%s: core's credentials directory holds %q", when, e.Name())
+			}
+		}
+	}
+
+	// 1. No latch: pay_invoice is RESTRICTED, and the guard refuses a
+	// request made past core.
+	noSpendCredential("before authorization")
 	if code, _ := call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(10_000_000, false)}); code != nwc.ErrRestricted {
 		t.Fatalf("expected RESTRICTED before authorization, got %q", code)
+	}
+	if res := askGuard("pay", guardapi.PayRequest{Invoice: makeFakeInvoice(1_000_000, false), FeeLimitMsat: 1000}); res.Status != guardapi.PayRefused || !strings.Contains(res.Reason, "disabled") {
+		t.Fatalf("the guard should refuse before authorization, got %+v", res)
 	}
 
 	// 2. The ceremony: the package action writes the authorization file.
@@ -128,24 +155,8 @@ func TestSendingEndToEnd(t *testing.T) {
 		}
 	}
 	writeAuth(true, 60_000_000, 120_000_000) // 60k sats per payment, 120k sats per day
-	waitFor(t, "spend credential", 15*time.Second, func() bool {
-		st, err := os.Stat(filepath.Join(credDir, "spend.macaroon"))
-		return err == nil && st.Size() > 0
-	})
-	raw, _ := os.ReadFile(filepath.Join(credDir, "spend.macaroon"))
-	caveats, _ := macaroon.Caveats(hexOf(raw))
-	found := false
-	for _, c := range caveats {
-		if strings.HasPrefix(c, "lnd-custom "+guard.MiddlewareName+" ") {
-			found = true
-		}
-	}
-	if !found || len(caveats) != 3 {
-		t.Fatalf("spend credential caveats: %v", caveats)
-	}
-	if !svc.SendingEnabled() {
-		t.Fatal("core should see sending enabled")
-	}
+	waitFor(t, "core sees sending enabled", 15*time.Second, svc.SendingEnabled)
+	noSpendCredential("after authorization")
 
 	// 3. Sending is on, but alice is a fresh wallet with nothing in it: her
 	// own balance refuses before the guard is ever consulted.
@@ -219,22 +230,15 @@ func TestSendingEndToEnd(t *testing.T) {
 		t.Fatalf("failed payment left a reservation: %v", reserved)
 	}
 
-	// 6. A core that ignores its own limits: drive LND's REST directly with
-	// the spend credential, as a compromised core would, for an amount the
-	// 24-hour window cannot absorb. The guard refuses it.
-	direct, err := lnd.New(lndFake.srv.URL, lndFake.caFile, filepath.Join(credDir, "spend.macaroon"))
-	if err != nil {
-		t.Fatal(err)
+	// 6. A core that ignores its own limits: ask the guard directly, as a
+	// compromised core would, for an amount the 24-hour window cannot
+	// absorb. The guard refuses it, and nothing reaches LND.
+	sentBefore := grpcFake.paymentCount()
+	if res := askGuard("pay", guardapi.PayRequest{Invoice: makeFakeInvoice(55_000_000, false), FeeLimitMsat: 1000}); res.Status != guardapi.PayRefused || !strings.Contains(res.Reason, "24-hour cap") {
+		t.Fatalf("direct over-window payment should be refused by the guard, got %+v", res)
 	}
-	_, err = direct.SendPaymentV2(ctx, lnd.SendPaymentRequest{PaymentRequest: makeFakeInvoice(55_000_000, false), FeeLimitMsat: 1000, TimeoutSeconds: 10})
-	if err == nil || !strings.Contains(err.Error(), "guard:") {
-		t.Fatalf("direct over-window payment should be refused by the guard, got %v", err)
-	}
-	// ...and a method the credential names but the guard has no pricer
-	// for would also be refused; DecodePayReq is on the read-only list and
-	// passes, which is the only reason core can price before paying.
-	if _, err := direct.DecodePayReq(ctx, makeFakeInvoice(1000, false)); err != nil {
-		t.Fatalf("DecodePayReq under the spend credential: %v", err)
+	if n := grpcFake.paymentCount(); n != sentBefore {
+		t.Fatalf("a refused payment reached LND: %d payments, was %d", n, sentBefore)
 	}
 
 	// 7. A connection budget is core's own refusal, before the guard.
@@ -342,76 +346,27 @@ func TestSendingEndToEnd(t *testing.T) {
 		t.Fatalf("lowering caps: %v", err)
 	}
 
-	// 9. Disable: the credential disappears and payments are RESTRICTED.
-	// Three things end a spend credential, and each holds without the other
-	// two. To see the first two alone, LND is made to fail the third.
-	spendKey := strconv.FormatUint(guard.SpendRootKeyID, 10)
-	deletions := func() int {
-		n := 0
-		for _, e := range lndFake.keys() {
-			if e == "delete "+spendKey {
-				n++
-			}
-		}
-		return n
-	}
-	deletedBefore := deletions()
-	lndFake.mu.Lock()
-	lndFake.deleteErr = true
-	lndFake.mu.Unlock()
+	// 9. Disable: payments are RESTRICTED in core, and the guard itself
+	// refuses, whatever core is or does.
 	if _, err := svc.DisableSending(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "spend credential removed", 5*time.Second, func() bool {
-		_, err := os.Stat(filepath.Join(credDir, "spend.macaroon"))
-		return err != nil
-	})
+	waitFor(t, "core sees sending disabled", 5*time.Second, func() bool { return !svc.SendingEnabled() })
 	if code, _ := call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(1_000_000, false)}); code != nwc.ErrRestricted {
 		t.Fatalf("expected RESTRICTED after disable, got %q", code)
 	}
-	// Even the old credential, if kept by a compromised core, is dead: the
-	// guard's latch is off. (LND still has the root key, so the request
-	// gets as far as the guard.)
-	_, err = direct.SendPaymentV2(ctx, lnd.SendPaymentRequest{PaymentRequest: makeFakeInvoice(1_000_000, false), FeeLimitMsat: 1000, TimeoutSeconds: 10})
-	if err == nil || !strings.Contains(err.Error(), "disabled") {
-		t.Fatalf("stale credential after disable should be refused by the guard, got %v", err)
+	sentBefore = grpcFake.paymentCount()
+	if res := askGuard("pay", guardapi.PayRequest{Invoice: makeFakeInvoice(1_000_000, false), FeeLimitMsat: 1000}); res.Status != guardapi.PayRefused || !strings.Contains(res.Reason, "disabled") {
+		t.Fatalf("the guard should refuse after disable, got %+v", res)
 	}
-	// The guard reports that the revocation is still owed, and turning
-	// sending back on does not get round it: nothing is baked under a key
-	// that should have been deleted.
-	waitFor(t, "the failed revocation is reported", 5*time.Second, func() bool {
-		st, err := svc.GuardStatus(ctx)
-		return err == nil && strings.Contains(fmt.Sprint(st["last_error"]), "revoke the spend credential")
-	})
+	if n := grpcFake.paymentCount(); n != sentBefore {
+		t.Fatalf("a payment reached LND with sending off: %d payments, was %d", n, sentBefore)
+	}
+	noSpendCredential("after disable")
+	// Only the ceremony turns it back on.
 	writeAuth(true, 60_000_000, 120_000_000)
-	waitFor(t, "authorization consumed", 5*time.Second, func() bool {
-		st, err := svc.GuardStatus(ctx)
-		return err == nil && st["sending_enabled"] == true
-	})
-	time.Sleep(300 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(credDir, "spend.macaroon")); err == nil {
-		t.Fatal("a spend credential was baked while the old spend root key was still at LND")
-	}
-	// LND answers again. The key goes, and LND itself now refuses the old
-	// credential, before the guard is asked anything.
-	lndFake.mu.Lock()
-	lndFake.deleteErr = false
-	lndFake.mu.Unlock()
-	if err := svc.RequestRebake(ctx); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "spend root key deleted at LND", 5*time.Second, func() bool { return deletions() > deletedBefore })
-	// Sending is on again, so a credential is baked under a new key with
-	// the same id, and a new nonce; the stale one stays dead.
-	waitFor(t, "spend credential re-baked", 15*time.Second, func() bool {
-		st, err := os.Stat(filepath.Join(credDir, "spend.macaroon"))
-		return err == nil && st.Size() > 0
-	})
-	_, err = direct.SendPaymentV2(ctx, lnd.SendPaymentRequest{PaymentRequest: makeFakeInvoice(1_000_000, false), FeeLimitMsat: 1000, TimeoutSeconds: 10})
-	if err == nil || !lnd.IsPermissionDenied(err) || strings.Contains(err.Error(), "guard:") {
-		t.Fatalf("credential from the previous authorization should be refused by LND itself, got %v", err)
-	}
+	waitFor(t, "core sees sending enabled again", 15*time.Second, svc.SendingEnabled)
 	if code, msg := call("pay_invoice", map[string]any{"invoice": makeFakeInvoice(1_000_000, false)}); code != "" {
-		t.Fatalf("payment with the new credential: %s %s", code, msg)
+		t.Fatalf("payment after re-authorizing: %s %s", code, msg)
 	}
 }

@@ -42,8 +42,8 @@ const (
 	KindNotify04     = 23196
 )
 
-// Methods this service implements. pay_invoice is advertised only once the
-// guard has a spend credential, which phase 1 never has.
+// Methods this service implements. pay_invoice is advertised only while the
+// guard has sending on.
 var (
 	ReadMethods   = []string{"get_info", "get_balance", "make_invoice", "lookup_invoice", "list_transactions"}
 	SpendMethods  = []string{"pay_invoice"}
@@ -94,8 +94,8 @@ type Service struct {
 	started time.Time // when this process began serving
 }
 
-// spending reports whether the spend credential exists right now; the guard
-// creates and removes that file, so this is the live truth.
+// spending reports whether the guard has sending on, as its status file says
+// right now. The guard decides again on every payment it is asked for.
 func (s *Service) spending() bool { return s.core.SendingEnabled() }
 
 // Expiration returns the event's NIP-40 expiration, if it has a valid one.
@@ -1252,8 +1252,8 @@ func (s *Service) notify(id *store.Identity, c *store.Connection, body []byte) {
 // relay has accepted the event (at startup the embedded relay comes up
 // after core, so the first attempt usually fails), and republishes whenever
 // the advertised method set changes — i.e. when sending is enabled or
-// disabled, since pay_invoice is advertised only while a spend credential
-// exists. On top of that it republishes everything every InfoRepublish, as
+// disabled, since pay_invoice is advertised only while sending is
+// on. On top of that it republishes everything every InfoRepublish, as
 // LNbits's nwcprovider does every minute: a relay can drop a stored event
 // without closing the socket, and a replaceable event costs nothing to
 // resend. Ten minutes rather than one because a wallet reads the info event

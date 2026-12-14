@@ -56,6 +56,16 @@ func sats(n int64) string {
 	return numfmt.GroupDigits(n) + " sats"
 }
 
+// exactSats writes an amount of millisats in sats without rounding it away:
+// "12 sats", "0.001 sats".
+func exactSats(msat int64) string {
+	if msat%1000 == 0 {
+		return sats(msat / 1000)
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%03d", msat%1000), "0")
+	return numfmt.GroupDigits(msat/1000) + "." + frac + " sats"
+}
+
 // signedSats is sats for an amount that may be negative (a balance after a
 // debit).
 func signedSats(n int64) string {
@@ -166,6 +176,16 @@ func New(o Options) (*Server, error) {
 			}
 			return sats(v / 1000)
 		},
+		// received is what a settled invoice was credited, when that is not
+		// the amount it asked for; "" otherwise, and when no record of it
+		// was kept. To the millisat: the case that matters is a tiny one.
+		"received": func(inv *store.Invoice) string {
+			if inv.State != store.InvoiceSettled || inv.AmtPaidMsat <= 0 || inv.AmtPaidMsat == inv.AmountMsat {
+				return ""
+			}
+			return exactSats(inv.AmtPaidMsat)
+		},
+		"exactsats": exactSats,
 		"smsat": func(v int64) string { // signed, for adjustments and positions
 			if v < 0 {
 				return "−" + sats(-v/1000)
@@ -448,6 +468,17 @@ func (s *Server) render(w http.ResponseWriter, name string, data map[string]any)
 	_, _ = w.Write(buf.Bytes())
 }
 
+// totalAvailable is the sum of what every identity has available. Each is a
+// number from stored rows and can be at either end of int64, so they are
+// summed whole and the total stops at an end instead of wrapping past it.
+func totalAvailable(balances map[string]store.Balance) int64 {
+	var sum amount.Total
+	for _, b := range balances {
+		sum.Add(b.Available)
+	}
+	return sum.Int64()
+}
+
 // ---- pages ----
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
@@ -455,12 +486,10 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ids, _ := s.o.Core.Store().ListIdentities()
 	balances := map[string]store.Balance{}
-	var total int64
 	for _, id := range ids {
-		b, _ := s.o.Core.Balance(id.ID)
-		balances[id.ID] = b
-		total += b.Available
+		balances[id.ID], _ = s.o.Core.Balance(id.ID)
 	}
+	total := totalAvailable(balances)
 	guard, gerr := s.o.Core.GuardStatus(ctx)
 	info, ierr := s.o.Core.NodeInfo(ctx)
 	data := map[string]any{
@@ -471,7 +500,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		"TotalMsat":   total,
 		"Guard":       guard,
 		"GuardErr":    errString(gerr),
-		"Problems":    append(problems(guard, gerr, info, ierr), s.strandedIdentities(ids)...),
+		"Problems":    append(append(problems(guard, gerr, info, ierr), s.strandedIdentities(ids)...), s.awaitingProblem(guard, gerr)...),
 		"Stranded":    s.strandedSet(ids),
 		"Config":      s.o.Core.Config(),
 		"Flash":       s.takeFlash(r),
@@ -557,10 +586,14 @@ func (s *Server) system(w http.ResponseWriter, r *http.Request) {
 	for _, d := range s.o.Core.Domains() {
 		endpoints = append(endpoints, endpointView{Domain: d, BaseURL: s.o.Core.BaseURLOn(d), RelayURL: s.o.Core.RelayOn(d)})
 	}
+	sys := newSystemView(guard)
+	if gerr == nil {
+		sys.Awaiting = s.awaiting(guard)
+	}
 	s.render(w, "system.html", map[string]any{
 		"Endpoints": endpoints,
 		"OnSystem":  true,
-		"Sys":       newSystemView(guard),
+		"Sys":       sys,
 		"GuardErr":  errString(gerr),
 		"Node":      info,
 		"NodeErr":   errString(ierr),
@@ -593,8 +626,38 @@ type systemView struct {
 	LastError      string
 	Receive        credentialView
 	SendingEnabled bool
-	Middleware     bool
-	Spend          credentialView
+	InFlight       []inFlightView
+	// Watched are payments the operator released while the node's record
+	// of them had not ended. They hold nothing; the guard still follows
+	// them. Carried: some of InFlight are from before 0.2.0:0.
+	Watched []inFlightView
+	Carried bool
+	// Unresolved are payments the guard held and cannot account for: the
+	// node has no record of them. They stay counted as spent for a day.
+	Unresolved []inFlightView
+	// The two limits in force; zero when the guard's status gives none.
+	MaxInFlight, PayWaitSeconds int
+	// Awaiting are core's pending payments that the guard cannot answer
+	// for (core.PaymentsAwaitingOperator).
+	Awaiting []inFlightView
+	// LastRelease is what became of the operator's last request to release
+	// a payment, if there has been one since the guard started.
+	LastRelease *releaseView
+	// PaidAfterRelease: the node paid a payment after the operator had
+	// released it.
+	PaidAfterRelease *releaseView
+}
+
+// releaseView is the outcome of one release request.
+type releaseView struct {
+	Hash, At, Result string
+	Released         bool
+}
+
+// inFlightView is one payment the guard has not seen the end of.
+type inFlightView struct {
+	Hash, Sats, Since string
+	Carried           bool
 }
 
 func guardTime(guard map[string]any, key string) (time.Time, bool) {
@@ -628,13 +691,108 @@ func newCredentialView(guard map[string]any, prefix string) credentialView {
 }
 
 func newSystemView(guard map[string]any) systemView {
-	v := systemView{Receive: newCredentialView(guard, "receive"), Spend: newCredentialView(guard, "spend")}
+	v := systemView{Receive: newCredentialView(guard, "receive")}
 	v.LNDState, _ = guard["lnd_state"].(string)
 	v.AdminOK, _ = guard["admin_macaroon_ok"].(bool)
 	v.LastError, _ = guard["last_error"].(string)
 	v.SendingEnabled, _ = guard["sending_enabled"].(bool)
-	v.Middleware, _ = guard["middleware_registered"].(bool)
+	most, _ := guard["max_payments_in_flight"].(float64)
+	wait, _ := guard["pay_wait_seconds"].(float64)
+	v.MaxInFlight, v.PayWaitSeconds = int(most), int(wait)
+	// Payments the guard is making and has not seen the end of.
+	list, _ := guard["payments_in_flight"].([]any)
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		hash, _ := m["payment_hash"].(string)
+		msat, _ := m["msat"].(float64)
+		p := inFlightView{Hash: hash, Sats: strconv.FormatInt(int64(msat)/1000, 10)}
+		if at, _ := m["at"].(string); at != "" {
+			if t, err := time.Parse(time.RFC3339Nano, at); err == nil {
+				p.Since = t.UTC().Format("2006-01-02 15:04 UTC")
+			}
+		}
+		if released, _ := m["released"].(bool); released {
+			v.Watched = append(v.Watched, p)
+			continue
+		}
+		p.Carried, _ = m["carried"].(bool)
+		v.Carried = v.Carried || p.Carried
+		v.InFlight = append(v.InFlight, p)
+	}
+	unresolved, _ := guard["payments_unresolved"].([]any)
+	for _, e := range unresolved {
+		m, _ := e.(map[string]any)
+		hash, _ := m["payment_hash"].(string)
+		msat, _ := m["msat"].(float64)
+		p := inFlightView{Hash: hash, Sats: strconv.FormatInt(int64(msat)/1000, 10)}
+		if at, _ := m["at"].(string); at != "" {
+			if t, err := time.Parse(time.RFC3339Nano, at); err == nil {
+				p.Since = t.UTC().Format("2006-01-02 15:04 UTC")
+			}
+		}
+		v.Unresolved = append(v.Unresolved, p)
+	}
+	release := func(key string) *releaseView {
+		last, _ := guard[key].(map[string]any)
+		if last == nil {
+			return nil
+		}
+		rv := &releaseView{}
+		rv.Hash, _ = last["payment_hash"].(string)
+		rv.Result, _ = last["result"].(string)
+		rv.Released, _ = last["released"].(bool)
+		if at, _ := last["at"].(string); at != "" {
+			if t, err := time.Parse(time.RFC3339Nano, at); err == nil {
+				rv.At = t.UTC().Format("2006-01-02 15:04 UTC")
+			}
+		}
+		return rv
+	}
+	v.LastRelease, v.PaidAfterRelease = release("last_release"), release("paid_after_release")
 	return v
+}
+
+// awaiting lists core's pending payments that the guard has no record of
+// and that are older than its record, so that only the operator can say how
+// they ended.
+func (s *Server) awaiting(guard map[string]any) []inFlightView {
+	// Those the guard is following, and those it lists itself as
+	// unresolved, are shown where the guard's status puts them.
+	following := map[string]bool{}
+	for _, key := range []string{"payments_in_flight", "payments_unresolved"} {
+		list, _ := guard[key].([]any)
+		for _, e := range list {
+			m, _ := e.(map[string]any)
+			if h, _ := m["payment_hash"].(string); h != "" {
+				following[h] = true
+			}
+		}
+	}
+	var out []inFlightView
+	for _, p := range s.o.Core.PaymentsAwaitingOperator(following) {
+		out = append(out, inFlightView{Hash: p.PaymentHash, Sats: strconv.FormatInt((p.AmountMsat+p.FeeLimitMsat)/1000, 10), Since: p.CreatedAt.UTC().Format("2006-01-02 15:04 UTC")})
+	}
+	return out
+}
+
+// awaitingProblem names those payments on the dashboard.
+func (s *Server) awaitingProblem(guard map[string]any, guardErr error) []string {
+	if guardErr != nil {
+		return nil
+	}
+	var out []string
+	if list, _ := guard["payments_unresolved"].([]any); len(list) == 1 {
+		out = append(out, "The guard cannot account for 1 payment: your node has no record of it. It is counted against the 24-hour cap for a day, and its amount stays held until you settle it with the Release Payment action in StartOS. The System page lists it.")
+	} else if len(list) > 1 {
+		out = append(out, "The guard cannot account for "+strconv.Itoa(len(list))+" payments: your node has no record of them. They are counted against the 24-hour cap for a day, and their amounts stay held until you settle them with the Release Payment action in StartOS. The System page lists them.")
+	}
+	switch n := len(s.awaiting(guard)); {
+	case n == 1:
+		out = append(out, "1 pending payment is older than the guard's record of payments, so the guard cannot say how it ended. Its amount stays held until you settle it with the Release Payment action in StartOS. The System page lists it.")
+	case n > 1:
+		out = append(out, strconv.Itoa(n)+" pending payments are older than the guard's record of payments, so the guard cannot say how they ended. Their amounts stay held until you settle them with the Release Payment action in StartOS. The System page lists them.")
+	}
+	return out
 }
 
 // problems lists, in plain sentences, whatever on the System page stops the
@@ -650,14 +808,6 @@ func problems(guard map[string]any, guardErr error, node *lnd.Info, nodeErr erro
 		}
 		if _, baked := guardTime(guard, "receive_expires"); !baked {
 			out = append(out, "There is no receive credential yet, so invoices cannot be created. The guard bakes one as soon as LND is unlocked and reachable.")
-		}
-		if on, _ := guard["sending_enabled"].(bool); on {
-			if reg, _ := guard["middleware_registered"].(bool); !reg {
-				out = append(out, "Sending is enabled but the guard's caps check is not registered with LND, so LND refuses every payment until it is.")
-			}
-			if _, baked := guardTime(guard, "spend_expires"); !baked {
-				out = append(out, "Sending is enabled but there is no spend credential yet, so payments fail until the guard bakes one.")
-			}
 		}
 	}
 	if nodeErr != nil {
@@ -753,6 +903,7 @@ func (s *Server) identityPage(w http.ResponseWriter, r *http.Request) {
 	}
 	conns, _ := s.o.Core.Store().ListConnections(id.ID)
 	invs, _ := s.o.Core.Store().ListInvoices(id.ID, 0, 25)
+	short, _ := s.o.Core.Store().InvoicesSettledShort(id.ID, 100)
 	pays, _ := s.o.Core.Store().ListPayments(id.ID, 0, 25)
 	adjs, _ := s.o.Core.Store().ListAdjustments(id.ID, 0, 25)
 	bal, _ := s.o.Core.Balance(id.ID)
@@ -760,6 +911,7 @@ func (s *Server) identityPage(w http.ResponseWriter, r *http.Request) {
 		"Identity":      id,
 		"Connections":   conns,
 		"Invoices":      invs,
+		"SettledShort":  short,
 		"Payments":      pays,
 		"Adjustments":   adjs,
 		"Balance":       bal,
@@ -1019,7 +1171,7 @@ func (s *Server) sendingDisable(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.o.Core.DisableSending(ctx); err != nil {
 		s.setFlash(r, flash{Title: "Not disabled", Message: err.Error(), Error: true})
 	} else {
-		s.setFlash(r, flash{Title: "Sending disabled", Message: "The spend credential is gone. Re-enable it with the Authorize Sending action in StartOS."})
+		s.setFlash(r, flash{Title: "Sending disabled", Message: "The guard pays nothing now. Payments already in flight run to their end. Re-enable sending with the Configure Sending action in StartOS."})
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
