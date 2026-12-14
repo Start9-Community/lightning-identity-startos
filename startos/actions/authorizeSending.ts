@@ -44,7 +44,8 @@ export const authorizeSending = sdk.Action.withInput(
       description: i18n(
         'Off refuses every new payment. Payments already in flight run to their end.',
       ),
-      default: true,
+      // Never on by itself: sending is turned on by the operator's own hand.
+      default: false,
       warning: null,
     }),
     maxPaymentSat: Value.number({
@@ -109,10 +110,11 @@ export const authorizeSending = sdk.Action.withInput(
   // Prefill preserves disabled sending and zero caps.
   async () => {
     const status = await readGuardStatus()
-    // A new guard reports sending off and both caps at zero, and that is
-    // nothing an operator chose: the form then opens on its defaults, as a
-    // first authorization should. Once anything has been asked of the guard
-    // (sending_configured), off and zero are shown as they are.
+    // A new guard reports both caps at zero, and that is nothing an
+    // operator chose: the caps then open on their defaults, for the operator
+    // to keep or change. Once anything has been asked of the guard
+    // (sending_configured), zero is shown as zero. The switch always opens
+    // as sending is, so on a new guard it opens off.
     const neverAuthorized = status?.sending_configured === false
     const whole = (v: unknown, min: number, max: number) =>
       typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max
@@ -124,7 +126,7 @@ export const authorizeSending = sdk.Action.withInput(
         : undefined
     const inForce = {
       enabled:
-        typeof status?.sending_enabled === 'boolean' && !neverAuthorized
+        typeof status?.sending_enabled === 'boolean'
           ? status.sending_enabled
           : undefined,
       maxPaymentSat: neverAuthorized
