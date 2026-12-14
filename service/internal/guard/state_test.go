@@ -132,7 +132,7 @@ func TestWhatTheGuardForgetsItSaysSo(t *testing.T) {
 		t.Helper()
 		g.stateMu.Lock()
 		defer g.stateMu.Unlock()
-		g.setOutcomeLocked(h(i), now.Add(-age), PayResult{Status: status, PaymentHash: h(i)})
+		g.setOutcomeLocked(h(i), Outcome{At: now.Add(-age), Result: PayResult{Status: status, PaymentHash: h(i)}})
 		if err := g.saveStateLocked(); err != nil {
 			t.Fatal(err)
 		}

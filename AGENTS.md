@@ -81,16 +81,15 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   timer settles, releases or replaces one, and neither does an error on the guard's call,
   whatever its status code. LND asked about a payment it has not yet written down shows
   nothing of it: that is believed only when one guard process has seen it twice,
-  `LookupAfter` apart (`absentTwice`). Even then a reservation is given back only if LND
-  had answered the guard's call with an error. Where the guard heard nothing, LND may
-  have made the payment and its record been deleted: the amount stays counted and the
-  payment is `unresolved`, for the operator (`shelvePayment`).
-- LND keeps one record per payment hash, and it is not always the guard's payment. Never
-  decide whose it is by comparing a clock with LND's. A payment the guard makes carries
-  the mark of the record that was there before it asked (`payment.before`); a record with
-  that mark is not its own and any other is. Only a payment taken over from a version
-  before 0.2.0:0, which has no mark, goes by the record's creation time, and where that
-  does not fit the guard says nothing and leaves it to the operator (`shelvePayment`).
+  `LookupAfter` apart (`absentTwiceLocked`). Even then a reservation is given back only
+  if LND had answered the guard's call with an error. Where the guard heard nothing,
+  LND may have made the payment and its record been deleted: the amount stays counted
+  and the payment is `unresolved`, for the operator.
+- LND keeps one record per payment hash. Automatic reconciliation and Release Payment
+  use `payment.recordRelation` to identify the attempt a record belongs to. A payment
+  the guard makes carries the mark of the record that was there before it asked; a
+  record with that mark is not its own. Only a payment taken over from before 0.2.0:0
+  goes by the record's creation time.
 - What an earlier version left in `state.json` is taken over once, at the first start
   (`State.Layout`). A ledger entry is a spend; never follow one again at a later start.
 - `payment` answers only for payments the guard made, from the guard's own record, never
@@ -100,15 +99,15 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   (`guard/authorization.json`, `guard/release.json`). Nothing core can send does any of
   them. A release goes by LND's record, never by the request alone, and never by one
   reading of a record that has not ended: the payment must be old enough, and the guard
-  must have watched the record stand unchanged (`quietFor`). A payment taken over from a
+  must have watched the record stand unchanged (`quietForLocked`). A payment taken over from a
   version before 0.2.0:0 is not released at all while its record has not ended. A released payment stays in
   the guard's books, holding nothing, until LND's record ends, and is booked if LND pays it.
 - The guard says "unknown" for a payment it never made and for one it has forgotten, and
   says with it where its record begins (`record_since`). Core treats "unknown" as "never
   made" only of a payment begun after that. Anything that makes the guard forget must
   move that time.
-- The guard gives out a preimage only for a payment it followed to its end. Core books no
-  more for a payment than the row asked for, whatever a result says.
+- The guard gives out a preimage only for a payment it held. An operator-vouched outcome
+  can answer `payment`, never `pay`. Core books no more than the row asked for.
 - An answer on a socket may be larger than a request (`ipc.MaxResponse`, `ipc.MaxFrame`),
   because the server is the side whose word is taken. A message too large to send must
   fail by itself and never close the connection: other calls, payments among them, are

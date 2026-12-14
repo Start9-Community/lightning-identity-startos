@@ -467,6 +467,9 @@ func TestTheOperatorSettlesAPaymentTheGuardNeverHeld(t *testing.T) {
 	if _, spent := g.used(); spent != 10_000+40_000 {
 		t.Fatalf("after the node paid a released payment: spent %d, want 50000", spent)
 	}
+	if res := g.Payment(stuck); res.Status != PaySucceeded || res.ValueMsat != 40_000 || res.Preimage != "" {
+		t.Fatalf("late result for a payment the guard did not make: %+v", res)
+	}
 	// That is told apart from the outcome of the last request, which stays.
 	if st := g.snapshot(); st.PaidAfterRelease == nil || st.PaidAfterRelease.PaymentHash != stuck || !strings.Contains(st.PaidAfterRelease.Result, "has paid a payment that was released") ||
 		st.LastRelease == nil || st.LastRelease.PaymentHash != failed {
@@ -604,5 +607,61 @@ func TestAReleaseIsNotAShortcut(t *testing.T) {
 	time.Sleep(ReleaseQuiet)
 	if out := r.release(hash); !out.Released {
 		t.Fatalf("the same payment once it has been watched: %+v", out)
+	}
+}
+
+func TestReleaseRequiresARecordOfTheHeldAttempt(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		carried bool
+		at      time.Time
+		status  lnrpc.Payment_PaymentStatus
+	}{
+		{"previous failed attempt", false, now.Add(-time.Hour), lnrpc.Payment_FAILED},
+		{"different attempt after upgrade", true, now, lnrpc.Payment_SUCCEEDED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newFakeNode()
+			g := newPayGuard(t, t.TempDir(), node, 60_000, 500_000, nil)
+			hash := hashOf("ab")
+			node.plant(hash, 10_000, tc.status, tc.at)
+			p := &payment{hash: hash, msat: 10_100, at: now.Add(-30 * time.Minute), carried: tc.carried, done: make(chan struct{})}
+			if !tc.carried {
+				p.before = markOf(node.record(hash))
+			}
+			g.stateMu.Lock()
+			g.payments[hash] = p
+			g.stateMu.Unlock()
+
+			if out := (&releaseRig{t: t, g: g}).release(hash); out.Released || !strings.Contains(out.Result, "no record of this payment attempt") {
+				t.Fatalf("release without a record of the held attempt: %+v", out)
+			}
+			if reserved, spent := g.used(); reserved != 10_100 || spent != 0 || g.Payment(hash).Status != PayInFlight {
+				t.Fatalf("release changed the reservation: %d reserved, %d spent, result %+v", reserved, spent, g.Payment(hash))
+			}
+		})
+	}
+}
+
+func TestReleaseWaitsForAdmissionLookup(t *testing.T) {
+	g := newPayGuard(t, t.TempDir(), newFakeNode(), 60_000, 500_000, nil)
+	hash := hashOf("ab")
+	r := &releaseRig{t: t, g: g}
+	r.write(hash, time.Hour)
+	func() {
+		release, _ := g.claimAttemptLookup(hash)
+		defer release()
+		g.applyRelease(context.Background())
+		if _, err := os.Stat(g.releasePath()); err != nil {
+			t.Fatalf("release did not wait for admission: %v", err)
+		}
+		if res := g.Payment(hash); res.Status != PayUnknown {
+			t.Fatalf("release committed while admission was pending: %+v", res)
+		}
+	}()
+	g.applyRelease(context.Background())
+	if out := r.last(); out == nil || !out.Released {
+		t.Fatalf("queued release was not applied: %+v", out)
 	}
 }

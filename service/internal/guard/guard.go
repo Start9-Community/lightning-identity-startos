@@ -164,8 +164,7 @@ type Status struct {
 	// LastRelease is what became of the operator's last request to release
 	// a payment's reservation (release.go).
 	LastRelease *ReleaseOutcome `json:"last_release,omitempty"`
-	// Unresolved are payments the guard held and cannot account for: LND
-	// has no record of them (shelvePayment). Msat is what stays counted.
+	// Unresolved are reservations counted as spent without a terminal verdict.
 	Unresolved []PaymentInFlight `json:"payments_unresolved,omitempty"`
 	// PaidAfterRelease is the last payment the node paid after the operator
 	// had released it, if there has been one since the guard started.
@@ -189,7 +188,8 @@ type Guard struct {
 	// payments are those the guard is making (pay.go), by payment hash:
 	// each a reservation against the 24-hour window until LND says how it
 	// ended.
-	payments map[string]*payment
+	payments       map[string]*payment
+	attemptLookups map[string]chan struct{}
 	// quiet is, by payment hash, since when LND's record of a payment that
 	// has not ended has stood as it stands, with no HTLC out (release.go).
 	// It is this process's own observation and is not written down.
@@ -236,7 +236,10 @@ func New(cfg Config) (*Guard, error) {
 			return nil, err
 		}
 	}
-	g := &Guard{cfg: cfg, log: cfg.Log, kick: make(chan struct{}, 1), payments: map[string]*payment{}, quiet: map[string]*quiet{}}
+	g := &Guard{
+		cfg: cfg, log: cfg.Log, kick: make(chan struct{}, 1),
+		payments: map[string]*payment{}, attemptLookups: map[string]chan struct{}{}, quiet: map[string]*quiet{},
+	}
 	g.status.ReceiveMethods = ReceiveMethods
 	g.status.ReceiveRootKeyID = strconv.FormatUint(ReceiveRootKeyID, 10)
 	if err := g.loadState(); err != nil {
@@ -378,8 +381,9 @@ func (g *Guard) snapshot() Status {
 
 // refreshSpendStatus copies the policy numbers into the status document.
 func (g *Guard) refreshSpendStatus() {
-	now := time.Now()
 	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	now := time.Now()
 	enabled, maxP, max24, spent, reserved := g.state.SendingEnabled, g.state.MaxPaymentMsat, g.state.Max24hMsat, g.spentLocked(now), g.reservedLocked()
 	wait, most, since := g.payWaitLocked(), g.maxPaymentsInFlightLocked(), g.recordSinceLocked(now)
 	var inFlight []PaymentInFlight
@@ -394,7 +398,6 @@ func (g *Guard) refreshSpendStatus() {
 	}
 	news := g.paidAfterRelease
 	g.paidAfterRelease = nil
-	g.stateMu.Unlock()
 	sort.Slice(unresolved, func(i, j int) bool { return unresolved[i].At.Before(unresolved[j].At) })
 	sort.Slice(inFlight, func(i, j int) bool { return inFlight[i].At.Before(inFlight[j].At) })
 	g.update(func(s *Status) {
@@ -409,11 +412,10 @@ func (g *Guard) refreshSpendStatus() {
 
 func (g *Guard) update(fn func(*Status)) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	fn(&g.status)
 	g.status.UpdatedAt = time.Now().UTC()
-	snap := g.status
-	g.mu.Unlock()
-	b, _ := json.MarshalIndent(snap, "", "  ")
+	b, _ := json.MarshalIndent(g.status, "", "  ")
 	_ = writeAtomic(filepath.Join(g.cfg.CredentialsDir, "status.json"), b, 0o644)
 }
 

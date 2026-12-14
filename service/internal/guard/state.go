@@ -76,8 +76,7 @@ type LedgerEntry struct {
 	At   time.Time `json:"at"`
 	Msat int64     `json:"msat"`
 	Hash string    `json:"payment_hash,omitempty"`
-	// Unresolved: counted as spent because nothing shows that it was not
-	// (shelvePayment), not because LND said it was paid.
+	// Unresolved is counted as spent without a terminal verdict.
 	Unresolved bool `json:"unresolved,omitempty"`
 }
 

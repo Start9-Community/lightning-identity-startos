@@ -6,6 +6,11 @@ import { i18n } from '../i18n'
 import { sdk } from '../sdk'
 
 const { InputSpec, Value } = sdk
+const minCapSat = 0
+const maxPaymentSat = 100_000_000
+const max24hSat = 1_000_000_000
+const inFlight = { min: 1, max: 128 }
+const waitSeconds = { min: 5, max: 300 }
 
 /**
  * The sending ceremony. This action is the only way to enable sending or to
@@ -49,8 +54,8 @@ export const authorizeSending = sdk.Action.withInput(
       ),
       required: true,
       default: 25000,
-      min: 0,
-      max: 100000000,
+      min: minCapSat,
+      max: maxPaymentSat,
       integer: true,
       step: null,
       units: 'sats',
@@ -64,8 +69,8 @@ export const authorizeSending = sdk.Action.withInput(
       ),
       required: true,
       default: 100000,
-      min: 0,
-      max: 1000000000,
+      min: minCapSat,
+      max: max24hSat,
       integer: true,
       step: null,
       units: 'sats',
@@ -79,8 +84,7 @@ export const authorizeSending = sdk.Action.withInput(
       ),
       required: false,
       default: 32,
-      min: 1,
-      max: 128,
+      ...inFlight,
       integer: true,
       step: null,
       units: null,
@@ -94,8 +98,7 @@ export const authorizeSending = sdk.Action.withInput(
       ),
       required: false,
       default: 75,
-      min: 5,
-      max: 300,
+      ...waitSeconds,
       integer: true,
       step: null,
       units: 'seconds',
@@ -103,9 +106,7 @@ export const authorizeSending = sdk.Action.withInput(
       warning: null,
     }),
   }),
-  // The form opens on what is in force, where the guard's status says: an
-  // operator changing one figure should not have to remember the others, and
-  // a cap lowered in the Admin UI should not go back up unnoticed.
+  // Prefill preserves disabled sending and zero caps.
   async () => {
     const status = await readGuardStatus()
     const whole = (v: unknown, min: number, max: number) =>
@@ -113,14 +114,26 @@ export const authorizeSending = sdk.Action.withInput(
         ? v
         : undefined
     const sats = (v: unknown, max: number) =>
-      typeof v === 'number' && v >= 1000
-        ? whole(Math.floor(v / 1000), 1, max)
+      typeof v === 'number'
+        ? whole(Math.floor(v / 1000), minCapSat, max)
         : undefined
     const inForce = {
-      maxPaymentSat: sats(status?.max_payment_msat, 100000000),
-      max24hSat: sats(status?.max_24h_msat, 1000000000),
-      maxPaymentsInFlight: whole(status?.max_payments_in_flight, 1, 128),
-      payWaitSeconds: whole(status?.pay_wait_seconds, 5, 300),
+      enabled:
+        typeof status?.sending_enabled === 'boolean'
+          ? status.sending_enabled
+          : undefined,
+      maxPaymentSat: sats(status?.max_payment_msat, maxPaymentSat),
+      max24hSat: sats(status?.max_24h_msat, max24hSat),
+      maxPaymentsInFlight: whole(
+        status?.max_payments_in_flight,
+        inFlight.min,
+        inFlight.max,
+      ),
+      payWaitSeconds: whole(
+        status?.pay_wait_seconds,
+        waitSeconds.min,
+        waitSeconds.max,
+      ),
     }
     // Only what is known: a figure left out keeps the form's default.
     return Object.fromEntries(

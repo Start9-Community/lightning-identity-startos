@@ -187,12 +187,9 @@ type payment struct {
 	// refuses those). A record that still has this mark is not this
 	// payment's: under it nothing has been begun or sent since.
 	before mark
-	// decisive: the guard's own call came back with an error. It is not
-	// believed by itself; it says how a payment LND turns out to have no
-	// record of is named: refused, where one whose stream merely broke is
-	// failed.
+	// A refusal still requires two observations of absence.
 	decisive bool
-	why      string // what that error said
+	why      string
 	// absentAt: when LND was first seen, by this process, to have nothing
 	// of this payment (no record, or only the one from before). It is
 	// believed when it is seen again LookupAfter later.
@@ -203,13 +200,11 @@ type payment struct {
 	// than carriedMargin after the time written down. booked: that version
 	// had it in its ledger, as spent.
 	carried, booked bool
-	// released: the operator gave its reservation up (release.go). It
-	// holds nothing (msat is zero, was is what it held) and is still
-	// watched: if LND pays it after all, it is booked.
-	released bool
-	was      int64
-	done     chan struct{} // closed when the payment has ended
-	result   PayResult     // valid once done is closed
+	released        bool
+	// The released hold; zero for a watch that never held a reservation.
+	was    int64
+	done   chan struct{}
+	result PayResult // valid once done is closed
 }
 
 // carriedMargin is how much later than the time an earlier version wrote
@@ -282,82 +277,108 @@ func (g *Guard) Pay(ctx context.Context, req PayRequest) PayResult {
 		return refused("guard: payment total is out of range")
 	}
 
-	// One payment per hash. A second request for one the guard is making,
-	// or has made, is answered with that payment and starts nothing.
-	g.stateMu.Lock()
-	held, answer := g.heldLocked(hash)
-	g.stateMu.Unlock()
-	if held != nil {
-		return g.await(ctx, held)
-	}
-	if answer != nil {
-		return *answer
-	}
-	// LND's record of this hash as it stands before the guard asks. If it
-	// is in flight or paid, LND would refuse the payment; the guard does,
-	// without reserving. Otherwise there is none, or one that failed, and
-	// its mark is how the guard will know afterwards whether the record it
-	// is shown is of the payment it asked for.
-	u, err := g.lndRecord(ctx, conn, hash)
-	switch {
-	case status.Code(err) == codes.NotFound:
-	case err != nil:
-		return refused("guard: cannot ask LND about this invoice")
-	case u.GetStatus() != lnrpc.Payment_FAILED:
-		return refused("guard: this node has already paid, or is paying, this invoice")
-	}
-	before := markOf(u)
-
-	now := time.Now()
-	g.stateMu.Lock()
-	if held, answer := g.heldLocked(hash); held != nil {
-		g.stateMu.Unlock()
-		return g.await(ctx, held)
-	} else if answer != nil {
-		g.stateMu.Unlock()
-		return *answer
-	}
-	if !g.state.SendingEnabled {
-		g.stateMu.Unlock()
-		return refused("guard: sending is disabled")
-	}
-	if g.state.MaxPaymentMsat <= 0 || g.state.Max24hMsat <= 0 {
-		g.stateMu.Unlock()
-		return refused("guard: spending caps are zero")
-	}
-	if total > g.state.MaxPaymentMsat {
-		g.stateMu.Unlock()
-		return refused(fmt.Sprintf("guard: payment of %d msat (with fee limit) exceeds the per-payment cap of %d msat", total, g.state.MaxPaymentMsat))
-	}
-	if n := g.inFlightLocked(); n >= g.maxPaymentsInFlightLocked() {
-		g.stateMu.Unlock()
-		return refused(fmt.Sprintf("guard: %d payments are in flight already", n))
-	}
-	used := g.spentLocked(now) + g.reservedLocked()
-	if used+total > g.state.Max24hMsat {
-		g.stateMu.Unlock()
-		return refused(fmt.Sprintf("guard: payment of %d msat would exceed the 24-hour cap (%d of %d msat already used)", total, used, g.state.Max24hMsat))
-	}
-	p := &payment{hash: hash, msat: total, at: now, live: true, before: before, done: make(chan struct{})}
-	g.payments[hash] = p
-	delete(g.state.Outcomes, hash) // a new attempt at an invoice that failed before
-	if err := g.saveStateLocked(); err != nil {
-		// A reservation that cannot be written down could be forgotten by a
-		// restart while the payment is in flight: refuse rather than risk it.
-		delete(g.payments, hash)
-		g.stateMu.Unlock()
-		g.log.Error("guard: cannot persist reservation", "err", err)
-		return refused("guard: cannot record the payment; refusing it")
-	}
-	g.stateMu.Unlock()
-	g.log.Info("guard: payment reserved", "msat", total, "hash", hash)
-
 	send := &routerrpc.SendPaymentRequest{PaymentRequest: bolt11, FeeLimitMsat: req.FeeLimitMsat, TimeoutSeconds: payTimeoutSeconds, NoInflightUpdates: true}
 	if pr.GetNumMsat() == 0 {
 		send.AmtMsat = amount
 	}
-	go g.runPayment(p, conn, send)
-	return g.await(ctx, p)
+	p, res := g.startPayment(ctx, conn, hash, total, send)
+	if p != nil {
+		return g.await(ctx, p)
+	}
+	return res
+}
+
+// claimAttemptLookup excludes admission and operator settlement for this hash.
+// On contention it returns a channel closed when the lookup's owner releases it.
+func (g *Guard) claimAttemptLookup(hash string) (release func(), pending <-chan struct{}) {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	if done := g.attemptLookups[hash]; done != nil {
+		return nil, done
+	}
+	done := make(chan struct{})
+	g.attemptLookups[hash] = done
+	return func() {
+		g.stateMu.Lock()
+		delete(g.attemptLookups, hash)
+		close(done)
+		g.stateMu.Unlock()
+	}, nil
+}
+
+func (g *Guard) startPayment(ctx context.Context, conn *lndgrpc.Conn, hash string, total int64, send *routerrpc.SendPaymentRequest) (*payment, PayResult) {
+	for {
+		release, pending := g.claimAttemptLookup(hash)
+		if release != nil {
+			defer release()
+			break
+		}
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return nil, PayResult{Status: PayInFlight, PaymentHash: hash}
+		}
+	}
+	g.stateMu.Lock()
+	held, answer := g.heldLocked(hash)
+	g.stateMu.Unlock()
+	if held != nil {
+		return held, PayResult{}
+	}
+	if answer != nil {
+		return nil, *answer
+	}
+	u, err := g.lndRecord(ctx, conn, hash)
+	switch {
+	case status.Code(err) == codes.NotFound:
+	case err != nil:
+		return nil, refused("guard: cannot ask LND about this invoice")
+	case u.GetStatus() != lnrpc.Payment_FAILED:
+		return nil, refused("guard: this node has already paid, or is paying, this invoice")
+	}
+	p, res := g.reservePayment(hash, total, markOf(u))
+	if p != nil {
+		go g.runPayment(p, conn, send)
+	}
+	return p, res
+}
+
+// reservePayment durably holds the total before dispatch. The caller owns the lookup.
+func (g *Guard) reservePayment(hash string, total int64, before mark) (*payment, PayResult) {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	now := time.Now()
+	if !g.state.SendingEnabled {
+		return nil, refused("guard: sending is disabled")
+	}
+	if g.state.MaxPaymentMsat <= 0 || g.state.Max24hMsat <= 0 {
+		return nil, refused("guard: spending caps are zero")
+	}
+	if total > g.state.MaxPaymentMsat {
+		return nil, refused(fmt.Sprintf("guard: payment of %d msat (with fee limit) exceeds the per-payment cap of %d msat", total, g.state.MaxPaymentMsat))
+	}
+	if n := g.inFlightLocked(); n >= g.maxPaymentsInFlightLocked() {
+		return nil, refused(fmt.Sprintf("guard: %d payments are in flight already", n))
+	}
+	used := g.spentLocked(now) + g.reservedLocked()
+	if used+total > g.state.Max24hMsat {
+		return nil, refused(fmt.Sprintf("guard: payment of %d msat would exceed the 24-hour cap (%d of %d msat already used)", total, used, g.state.Max24hMsat))
+	}
+	p := &payment{hash: hash, msat: total, at: now, live: true, before: before, done: make(chan struct{})}
+	g.payments[hash] = p
+	previous, hadOutcome := g.state.Outcomes[hash]
+	delete(g.state.Outcomes, hash)
+	if err := g.saveStateLocked(); err != nil {
+		delete(g.payments, hash)
+		if hadOutcome {
+			g.state.Outcomes[hash] = previous
+		}
+		g.log.Error("guard: cannot persist reservation", "err", err)
+		return nil, refused("guard: cannot record the payment; refusing it")
+	}
+	delete(g.quiet, hash)
+	g.log.Info("guard: payment reserved", "msat", total, "hash", hash)
+	return p, PayResult{}
 }
 
 // heldLocked is what the guard already has under a hash: a payment it is
@@ -376,9 +397,8 @@ func (g *Guard) heldLocked(hash string) (held *payment, answer *PayResult) {
 	return nil, nil
 }
 
-// Payment answers for a payment the guard made, and for no other. Where it
-// has nothing to say, it says since when it would have: of a payment begun
-// after that, "unknown" means the guard never made it.
+// Payment answers from the guard's own records, including operator-vouched outcomes.
+// An unknown result names the start of the interval the guard can account for.
 func (g *Guard) Payment(hash string) PayResult {
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	g.stateMu.Lock()
@@ -439,12 +459,8 @@ func (g *Guard) runPayment(p *payment, conn *lndgrpc.Conn, send *routerrpc.SendP
 		if u, err = stream.Recv(); err != nil {
 			break
 		}
-		switch u.GetStatus() {
-		case lnrpc.Payment_SUCCEEDED:
-			g.endPayment(p, PayResult{Status: PaySucceeded, PaymentHash: p.hash, Preimage: u.GetPaymentPreimage(), ValueMsat: u.GetValueMsat(), FeeMsat: u.GetFeeMsat()})
-			return
-		case lnrpc.Payment_FAILED:
-			g.endPayment(p, PayResult{Status: PayFailed, PaymentHash: p.hash, Reason: u.GetFailureReason().String()})
+		if res, ended := terminalResult(p.hash, u); ended {
+			g.endPayment(p, res)
 			return
 		}
 	}
@@ -467,7 +483,7 @@ func (g *Guard) runPayment(p *payment, conn *lndgrpc.Conn, send *routerrpc.SendP
 			// accepts, shows what became of it.
 			return
 		}
-		g.resolvePayment(ctx, conn, p, status.Convert(err).Message())
+		g.resolvePayment(ctx, conn, p)
 		return
 	}
 	// The stream broke, or ended without a verdict. The payment may be in
@@ -478,44 +494,40 @@ func (g *Guard) runPayment(p *payment, conn *lndgrpc.Conn, send *routerrpc.SendP
 	g.log.Warn("guard: lost the stream of a payment; it stays reserved until LND says how it ended", "hash", p.hash, "err", err)
 }
 
-// endPayment settles p: a success goes into the ledger for what was paid,
-// anything else gives its reservation back. It does nothing unless p is
-// still the payment filed under its hash, or if the guard is stopping.
-func (g *Guard) endPayment(p *payment, res PayResult) { g.finishPayment(p, res, false) }
-
-// shelvePayment is for a payment the guard holds, is not following, and LND
-// shows no record of that could be its own: one an earlier version wrote
-// down, or one of the guard's own whose call ended without an answer from
-// LND. It may never have begun. It may also have been made, and its record
-// deleted from LND since. Nothing says which, so the guard does not say:
-// what was held for it stays counted as spent, in the ledger at the time
-// written down, where it ages out of the window like any spend; and the
-// payment is remembered as unresolved, which leaves it pending wherever it
-// was asked for until the operator decides (release.go).
-func (g *Guard) shelvePayment(p *payment) {
-	g.finishPayment(p, PayResult{Status: PayUnresolved, PaymentHash: p.hash, Reason: "the node has no record of this payment that could be its own"}, true)
+func terminalResult(hash string, u *lnrpc.Payment) (PayResult, bool) {
+	switch u.GetStatus() {
+	case lnrpc.Payment_SUCCEEDED:
+		return PayResult{Status: PaySucceeded, PaymentHash: hash, Preimage: u.GetPaymentPreimage(), ValueMsat: u.GetValueMsat(), FeeMsat: u.GetFeeMsat()}, true
+	case lnrpc.Payment_FAILED:
+		return PayResult{Status: PayFailed, PaymentHash: hash, Reason: u.GetFailureReason().String()}, true
+	default:
+		return PayResult{}, false
+	}
 }
 
-func (g *Guard) finishPayment(p *payment, res PayResult, shelve bool) {
+func (g *Guard) endPayment(p *payment, res PayResult) {
 	if g.lifetime().Err() != nil {
 		return
 	}
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
+	g.finishPaymentLocked(p, res)
+}
+
+// finishPaymentLocked only settles the current attempt for the hash.
+func (g *Guard) finishPaymentLocked(p *payment, res PayResult) {
 	if g.payments[p.hash] != p {
 		return
 	}
 	delete(g.payments, p.hash)
 	delete(g.quiet, p.hash)
 	now := time.Now().UTC()
-	switch {
-	case shelve:
+	outcome := Outcome{At: now, Result: res}
+	switch res.Status {
+	case PayUnresolved:
 		g.state.Ledger = append(g.state.Ledger, LedgerEntry{At: p.at, Msat: p.msat, Hash: p.hash, Unresolved: true})
-		g.setOutcomeLocked(p.hash, now, res)
-		o := g.state.Outcomes[p.hash]
-		o.HeldMsat = p.msat
-		g.state.Outcomes[p.hash] = o
-	case res.Status == PaySucceeded:
+		outcome.HeldMsat = p.msat
+	case PaySucceeded:
 		msat := res.ValueMsat + res.FeeMsat
 		if msat <= 0 {
 			msat = max(p.msat, p.was, 1)
@@ -531,11 +543,10 @@ func (g *Guard) finishPayment(p *payment, res PayResult, shelve bool) {
 			g.log.Error("guard: a payment released by the operator has succeeded; it is booked as spent", "hash", p.hash, "msat", msat)
 			g.paidAfterRelease = &ReleaseOutcome{PaymentHash: p.hash, At: now, Released: true, Result: fmt.Sprintf("Your node has paid a payment that was released: %d msat. It is counted against the 24-hour cap from now. The identity it was made for was given its amount back when it was released, and keeps it.", msat)}
 		}
-		g.setOutcomeLocked(p.hash, now, res)
-	case p.released:
-		// Already put down as failed, in the operator's words.
-	default:
-		g.setOutcomeLocked(p.hash, now, res)
+		outcome.Vouched = p.released && p.was == 0
+	}
+	if !p.released || res.Status == PaySucceeded {
+		res = g.setOutcomeLocked(p.hash, outcome)
 	}
 	if err := g.saveStateLocked(); err != nil {
 		g.log.Error("guard: save state", "err", err)
@@ -567,147 +578,98 @@ func (g *Guard) lndRecord(ctx context.Context, conn *lndgrpc.Conn, hash string) 
 	return u, nil
 }
 
-// resolvePayment asks LND for the record of a payment the guard is not
-// following on its own stream, and settles it if the record says how it
-// ended. It reports whether the payment is settled.
-//
-// Whose record it is shown is the question. LND keeps one record per hash,
-// and the one it shows may be of an earlier payment of the same invoice, or
-// of one made by something else on the node.
-//
-//   - A payment the guard made: the record is this payment's unless it is
-//     the record that was there before the guard asked, unchanged (p.before).
-//     That, and no record at all, mean LND has nothing of this payment. Each
-//     is also what LND shows in the moment between taking a request and
-//     writing its record, so it is believed only when it is seen twice,
-//     LookupAfter apart (absentTwice). No clock is compared with LND's.
-//     What follows from it depends on what the guard heard on its own call.
-//     If LND answered with an error, it refused, and the reservation is
-//     given back. If the call ended with no answer, or the guard was
-//     restarted, LND may have made the payment and lost its record since:
-//     the guard does not guess (shelvePayment).
-//   - A payment an earlier version wrote down: there is no mark from before
-//     it. The record is its own if it was created by the time written down
-//     (carriedMargin); a later one is of some other payment. With none that
-//     could be its own, the guard does not guess (shelvePayment).
-//   - A payment the operator released: whatever the record says. If the
-//     node paid it, it is booked; when the record has ended, or is gone, the
-//     watch is over.
-func (g *Guard) resolvePayment(ctx context.Context, conn *lndgrpc.Conn, p *payment, why string) bool {
-	u, err := g.lndRecord(ctx, conn, p.hash)
-	notFound := status.Code(err) == codes.NotFound
-	if err != nil && !notFound {
-		g.log.Warn("guard: cannot look up a payment; it stays reserved", "hash", p.hash, "err", err)
-		return false
+type recordRelation uint8
+
+const (
+	recordAbsent recordRelation = iota
+	recordUnrelated
+	recordCurrent
+)
+
+// recordRelation identifies the attempt, not merely its invoice.
+func (p *payment) recordRelation(u *lnrpc.Payment) recordRelation {
+	if u == nil {
+		return recordAbsent
 	}
-	g.stateMu.Lock()
-	released, carried, decisive, before := p.released, p.carried, p.decisive, p.before
-	g.stateMu.Unlock()
-	st := u.GetStatus()
-	succeeded := PayResult{Status: PaySucceeded, PaymentHash: p.hash, Preimage: u.GetPaymentPreimage(), ValueMsat: u.GetValueMsat(), FeeMsat: u.GetFeeMsat()}
-	failed := PayResult{Status: PayFailed, PaymentHash: p.hash, Reason: u.GetFailureReason().String()}
-	switch {
-	case released:
-		switch {
-		case notFound:
-			// LND has finished with it and its record is gone: there is
-			// nothing left to watch for.
-			if !g.absentTwice(ctx, p) {
-				return false
-			}
-			g.endPayment(p, failed)
-		case st == lnrpc.Payment_SUCCEEDED:
-			g.endPayment(p, succeeded)
-		case st == lnrpc.Payment_FAILED:
-			g.endPayment(p, failed)
-		default:
-			return false
+	if p.carried {
+		if ns := u.GetCreationTimeNs(); ns > 0 && time.Unix(0, ns).After(p.at.Add(carriedMargin)) {
+			return recordUnrelated
 		}
-	case carried:
-		later := !notFound && u.GetCreationTimeNs() > 0 && time.Unix(0, u.GetCreationTimeNs()).After(p.at.Add(carriedMargin))
-		switch {
-		case later:
-			g.log.Warn("guard: the node's record of a payment from before the update is of a later payment; it stays counted as it was, for the operator", "hash", p.hash)
-			g.shelvePayment(p)
-		case notFound:
-			if !g.absentTwice(ctx, p) {
-				return false
-			}
-			g.log.Warn("guard: the node has no record of a payment from before the update; it stays counted as it was, for the operator", "hash", p.hash)
-			g.shelvePayment(p)
-		case st == lnrpc.Payment_SUCCEEDED:
-			g.endPayment(p, succeeded)
-		case st == lnrpc.Payment_FAILED:
-			g.endPayment(p, failed)
-		default:
-			g.present(p, u)
-			return false
-		}
-	case notFound || (st == lnrpc.Payment_FAILED && markOf(u) == before):
-		if !g.absentTwice(ctx, p) {
-			return false
-		}
-		if !decisive {
-			// The guard's call ended without a word from LND, or this
-			// process never saw it end. A payment that never reached LND
-			// looks like this. So does one LND made whose record has been
-			// deleted since, and the guard cannot tell them apart.
-			g.log.Warn("guard: the node has no record of a payment the guard may have asked for; it stays counted as spent, for the operator", "hash", p.hash, "msat", p.msat)
-			g.shelvePayment(p)
-			break
-		}
-		// LND answered the guard's call with an error, and has nothing of
-		// the payment now or a minute later: it refused to begin.
-		res := PayResult{Status: PayRefused, PaymentHash: p.hash, Reason: "the node refused this payment"}
-		if why != "" {
-			res.Reason = why
-		}
-		g.endPayment(p, res)
-	case st == lnrpc.Payment_SUCCEEDED:
-		g.endPayment(p, succeeded)
-	case st == lnrpc.Payment_FAILED:
-		g.endPayment(p, failed)
-	default:
-		g.present(p, u)
-		return false // in flight
+	} else if u.GetStatus() == lnrpc.Payment_FAILED && markOf(u) == p.before {
+		return recordAbsent
 	}
-	return true
+	return recordCurrent
 }
 
-// absentTwice notes that LND has just been seen to have nothing of p, and
-// reports whether it was seen so before, LookupAfter ago or more, with
-// nothing of p seen in between. The first time, it arranges for LND to be
-// asked again when that time is up. The time is this process's own: a
-// restart begins again, and a step of the clock changes nothing.
-func (g *Guard) absentTwice(ctx context.Context, p *payment) bool {
+func (g *Guard) resolvePayment(ctx context.Context, conn *lndgrpc.Conn, p *payment) {
+	u, err := g.lndRecord(ctx, conn, p.hash)
+	if err != nil && status.Code(err) != codes.NotFound {
+		g.log.Warn("guard: cannot look up a payment; it stays reserved", "hash", p.hash, "err", err)
+		return
+	}
+	if ctx.Err() != nil || g.lifetime().Err() != nil {
+		return
+	}
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
+	if g.payments[p.hash] != p {
+		return
+	}
+	res, ended := terminalResult(p.hash, u)
+	if p.released {
+		if u != nil {
+			p.absentAt = time.Time{}
+		}
+		if ended {
+			g.finishPaymentLocked(p, res)
+		} else if u == nil && g.absentTwiceLocked(ctx, p) {
+			g.finishPaymentLocked(p, PayResult{Status: PayFailed, PaymentHash: p.hash})
+		}
+		return
+	}
+	switch p.recordRelation(u) {
+	case recordCurrent:
+		p.absentAt = time.Time{}
+		if ended {
+			g.finishPaymentLocked(p, res)
+		} else {
+			g.quietForLocked(p.hash, u)
+		}
+		return
+	case recordAbsent:
+		if !g.absentTwiceLocked(ctx, p) {
+			return
+		}
+		if p.decisive {
+			why := p.why
+			if why == "" {
+				why = "the node refused this payment"
+			}
+			g.finishPaymentLocked(p, PayResult{Status: PayRefused, PaymentHash: p.hash, Reason: why})
+			return
+		}
+	}
+	g.finishPaymentLocked(p, PayResult{Status: PayUnresolved, PaymentHash: p.hash, Reason: "the node has no record of this payment that could be its own"})
+}
+
+// absentTwiceLocked requires two observations separated by monotonic time.
+func (g *Guard) absentTwiceLocked(ctx context.Context, p *payment) bool {
 	if p.absentAt.IsZero() {
 		p.absentAt = time.Now()
 		time.AfterFunc(g.cfg.LookupAfter, func() {
 			g.stateMu.Lock()
-			held, why := g.payments[p.hash] == p, p.why
+			held := g.payments[p.hash] == p
 			g.stateMu.Unlock()
 			if !held || ctx.Err() != nil || g.lifetime().Err() != nil {
 				return
 			}
 			if conn, err := g.lndConn(ctx); err == nil {
-				g.resolvePayment(ctx, conn, p, why)
+				g.resolvePayment(ctx, conn, p)
 			}
 		})
 		return false
 	}
 	return time.Since(p.absentAt) >= g.cfg.LookupAfter
-}
-
-// present notes that LND has a record of p that is not ended: whatever was
-// seen of its absence before no longer counts. And it keeps the record's
-// mark, for the operator (quietFor).
-func (g *Guard) present(p *payment, u *lnrpc.Payment) {
-	g.stateMu.Lock()
-	p.absentAt = time.Time{}
-	g.stateMu.Unlock()
-	g.quietFor(p.hash, u)
 }
 
 // resolvePayments asks about every payment no stream of this process is
@@ -730,7 +692,7 @@ func (g *Guard) resolvePayments(ctx context.Context) {
 		return
 	}
 	for _, p := range ask {
-		g.resolvePayment(ctx, conn, p, "")
+		g.resolvePayment(ctx, conn, p)
 	}
 }
 
@@ -819,12 +781,16 @@ func (g *Guard) lifetime() context.Context {
 	return g.life
 }
 
-// setOutcomeLocked records how a payment ended.
-func (g *Guard) setOutcomeLocked(hash string, at time.Time, res PayResult) {
+// setOutcomeLocked returns the recorded result. Vouched outcomes never disclose proof.
+func (g *Guard) setOutcomeLocked(hash string, o Outcome) PayResult {
+	if o.Vouched {
+		o.Result.Preimage = ""
+	}
 	if g.state.Outcomes == nil {
 		g.state.Outcomes = map[string]Outcome{}
 	}
-	g.state.Outcomes[hash] = Outcome{At: at, Result: res}
+	g.state.Outcomes[hash] = o
+	return o.Result
 }
 
 // pruneOutcomesLocked drops what the guard no longer answers for: outcomes
