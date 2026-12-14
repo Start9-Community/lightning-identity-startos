@@ -319,7 +319,7 @@ func (g *Guard) LowerCaps(maxPayment, max24h int64) error {
 		return errors.New("caps must be ≥ 0")
 	}
 	if maxPayment > g.state.MaxPaymentMsat || max24h > g.state.Max24hMsat {
-		return errors.New("caps can only be lowered here; raise them with the Authorize Sending action in StartOS")
+		return errors.New("caps can only be lowered here; raise them with the Configure Sending action in StartOS")
 	}
 	if maxPayment > max24h {
 		return errors.New("per-payment cap must be ≤ the 24-hour cap")

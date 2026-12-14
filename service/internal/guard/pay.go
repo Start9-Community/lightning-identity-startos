@@ -110,7 +110,7 @@ func (g *Guard) inFlightLocked() (n int) {
 // the guard's choice, not the caller's.
 const payTimeoutSeconds = 60
 
-// The two limits an operator may set with Authorize Sending, and their
+// The two limits an operator may set with Configure Sending, and their
 // bounds. The wait is how long a caller is kept before it is told its
 // payment is still in flight: by default a little longer than LND looks for
 // a route, so that a payment that fails for want of one is answered as

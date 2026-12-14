@@ -2,7 +2,7 @@ import { LangDict } from './default'
 
 export default {
   es_ES: {
-    0: 'Autorizar envíos',
+    0: 'Configurar envíos',
     1: 'Habilite los pagos de Nostr Wallet Connect desde su nodo, con límites estrictos que el guardián aplica a cada pago que realiza, o cambie esos límites. Desactivar y reducir también puede hacerse en la interfaz de administración; activar y aumentar, solo aquí.',
     2: 'Mientras los envíos estén habilitados, las aplicaciones vinculadas por NWC con el permiso pay_invoice pueden gastar desde su nodo hasta estos límites.',
     3: 'Envíos habilitados',
@@ -88,7 +88,7 @@ export default {
     87: 'El guardián consulta el registro que su nodo tiene del pago en unos segundos. La página Sistema de la interfaz de administración muestra lo que hizo.',
   },
   de_DE: {
-    0: 'Senden autorisieren',
+    0: 'Senden konfigurieren',
     1: 'Aktivieren Sie Zahlungen über Nostr Wallet Connect von Ihrem Node, mit festen Obergrenzen, die der Guard bei jeder Zahlung durchsetzt, die er ausführt, oder ändern Sie diese Obergrenzen. Deaktivieren und Senken ist auch in der Admin-Oberfläche möglich; Aktivieren und Erhöhen nur hier.',
     2: 'Solange das Senden aktiviert ist, können über NWC gekoppelte Apps mit der Berechtigung pay_invoice bis zu diesen Obergrenzen von Ihrem Node ausgeben.',
     3: 'Senden aktiviert',
@@ -174,7 +174,7 @@ export default {
     87: 'Der Guard prüft den Eintrag Ihres Nodes zu der Zahlung innerhalb weniger Sekunden. Die Seite „System“ der Admin-Oberfläche zeigt, was er getan hat.',
   },
   pl_PL: {
-    0: 'Autoryzuj wysyłanie',
+    0: 'Konfiguruj wysyłanie',
     1: 'Włączenie płatności Nostr Wallet Connect z węzła, z twardymi limitami egzekwowanymi przez strażnika przy każdej płatności, którą wykonuje, lub zmiana tych limitów. Wyłączanie i obniżanie jest możliwe także w panelu administracyjnym; włączanie i podnoszenie tylko tutaj.',
     2: 'Gdy wysyłanie jest włączone, aplikacje sparowane przez NWC z uprawnieniem pay_invoice mogą wydawać środki z węzła do wysokości tych limitów.',
     3: 'Wysyłanie włączone',
@@ -260,7 +260,7 @@ export default {
     87: 'Strażnik sprawdzi zapis węzła dotyczący płatności w ciągu kilku sekund. Strona „System” panelu administracyjnego pokaże, co zrobił.',
   },
   fr_FR: {
-    0: 'Autoriser les envois',
+    0: 'Configurer les envois',
     1: "Activez les paiements Nostr Wallet Connect depuis votre nœud, avec des plafonds stricts que le gardien applique à chaque paiement qu'il effectue, ou modifiez ces plafonds. La désactivation et la baisse sont aussi possibles dans l'interface d'administration ; l'activation et la hausse, uniquement ici.",
     2: "Tant que les envois sont activés, les applications associées via NWC avec l'autorisation pay_invoice peuvent dépenser depuis votre nœud dans la limite de ces plafonds.",
     3: 'Envois activés',

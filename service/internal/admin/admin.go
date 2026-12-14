@@ -1171,7 +1171,7 @@ func (s *Server) sendingDisable(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.o.Core.DisableSending(ctx); err != nil {
 		s.setFlash(r, flash{Title: "Not disabled", Message: err.Error(), Error: true})
 	} else {
-		s.setFlash(r, flash{Title: "Sending disabled", Message: "The guard pays nothing now. Payments already in flight run to their end. Re-enable sending with the Authorize Sending action in StartOS."})
+		s.setFlash(r, flash{Title: "Sending disabled", Message: "The guard pays nothing now. Payments already in flight run to their end. Re-enable sending with the Configure Sending action in StartOS."})
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }

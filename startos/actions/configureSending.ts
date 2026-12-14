@@ -24,10 +24,10 @@ const waitSeconds = { min: 5, max: 300 }
  * than they are: how many payments it follows at once, and how long a caller
  * waits for one.
  */
-export const authorizeSending = sdk.Action.withInput(
-  'authorize-sending',
+export const configureSending = sdk.Action.withInput(
+  'configure-sending',
   async () => ({
-    name: i18n('Authorize Sending'),
+    name: i18n('Configure Sending'),
     description: i18n(
       'Enable Nostr Wallet Connect payments from your node, with hard caps the guard enforces on every payment it makes, or change those caps. Disabling and lowering can also be done in the Admin UI; enabling and raising only here.',
     ),
@@ -115,7 +115,7 @@ export const authorizeSending = sdk.Action.withInput(
     // to keep or change. Once anything has been asked of the guard
     // (sending_configured), zero is shown as zero. The switch always opens
     // as sending is, so on a new guard it opens off.
-    const neverAuthorized = status?.sending_configured === false
+    const neverConfigured = status?.sending_configured === false
     const whole = (v: unknown, min: number, max: number) =>
       typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max
         ? v
@@ -129,10 +129,10 @@ export const authorizeSending = sdk.Action.withInput(
         typeof status?.sending_enabled === 'boolean'
           ? status.sending_enabled
           : undefined,
-      maxPaymentSat: neverAuthorized
+      maxPaymentSat: neverConfigured
         ? undefined
         : sats(status?.max_payment_msat, maxPaymentSat),
-      max24hSat: neverAuthorized
+      max24hSat: neverConfigured
         ? undefined
         : sats(status?.max_24h_msat, max24hSat),
       maxPaymentsInFlight: whole(

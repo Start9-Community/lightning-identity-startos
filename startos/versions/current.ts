@@ -20,7 +20,7 @@ export const current = VersionInfo.of({
 **Features**
 
 - Release Payment action, for a payment your node will never finish. The System page lists the payments in flight.
-- Authorize Sending has two optional limits (payments in flight at once, and how long an app waits for a payment) and opens on the caps in force. Its Sending enabled switch now opens off unless sending is already on.
+- Authorize Sending is now named Configure Sending. It has two optional limits (payments in flight at once, and how long an app waits for a payment) and opens on the caps in force. Its Sending enabled switch now opens off unless sending is already on.
 - An identity's page shows what was received for a settled invoice when it differs from the invoice's amount, and lists any invoice settled for less.
 
 **Changes**
@@ -50,7 +50,7 @@ export const current = VersionInfo.of({
 **Novedades**
 
 - Acción Liberar pago, para un pago que su nodo nunca terminará. La página Sistema muestra los pagos en curso.
-- Autorizar envíos tiene dos límites opcionales (pagos en curso a la vez y cuánto espera una aplicación un pago) y se abre con los límites vigentes. Su interruptor Envíos habilitados se abre ahora desactivado salvo que los envíos ya estén activados.
+- Autorizar envíos se llama ahora Configurar envíos. Tiene dos límites opcionales (pagos en curso a la vez y cuánto espera una aplicación un pago) y se abre con los límites vigentes. Su interruptor Envíos habilitados se abre ahora desactivado salvo que los envíos ya estén activados.
 - La página de una identidad muestra lo recibido por una factura pagada cuando difiere de su importe, y enumera las facturas dadas por pagadas por menos de su importe.
 
 **Cambios**
@@ -80,7 +80,7 @@ export const current = VersionInfo.of({
 **Neu**
 
 - Aktion „Zahlung freigeben“ für eine Zahlung, die Ihr Node nie abschließen wird. Die Seite „System“ zeigt die laufenden Zahlungen.
-- „Senden autorisieren“ hat zwei optionale Grenzen (gleichzeitig laufende Zahlungen und wie lange eine App auf eine Zahlung wartet) und öffnet sich mit den geltenden Limits. Der Schalter „Senden aktiviert“ ist beim Öffnen jetzt aus, sofern das Senden nicht bereits eingeschaltet ist.
+- „Senden autorisieren“ heißt jetzt „Senden konfigurieren“. Die Aktion hat zwei optionale Grenzen (gleichzeitig laufende Zahlungen und wie lange eine App auf eine Zahlung wartet) und öffnet sich mit den geltenden Limits. Der Schalter „Senden aktiviert“ ist beim Öffnen jetzt aus, sofern das Senden nicht bereits eingeschaltet ist.
 - Die Seite einer Identität zeigt bei einer beglichenen Rechnung den erhaltenen Betrag, wenn er vom Rechnungsbetrag abweicht, und listet Rechnungen auf, die für weniger als ihren Betrag beglichen wurden.
 
 **Änderungen**
@@ -110,7 +110,7 @@ export const current = VersionInfo.of({
 **Nowości**
 
 - Akcja „Zwolnij płatność” dla płatności, której węzeł nigdy nie zakończy. Strona „System” pokazuje płatności w toku.
-- „Autoryzuj wysyłanie” ma dwa opcjonalne ograniczenia (liczba płatności w toku jednocześnie oraz czas oczekiwania aplikacji na płatność) i otwiera się z obowiązującymi limitami. Przełącznik „Wysyłanie włączone” jest teraz po otwarciu wyłączony, chyba że wysyłanie jest już włączone.
+- Akcja „Autoryzuj wysyłanie” nazywa się teraz „Konfiguruj wysyłanie”. Ma dwa opcjonalne ograniczenia (liczba płatności w toku jednocześnie oraz czas oczekiwania aplikacji na płatność) i otwiera się z obowiązującymi limitami. Przełącznik „Wysyłanie włączone” jest teraz po otwarciu wyłączony, chyba że wysyłanie jest już włączone.
 - Strona tożsamości pokazuje kwotę otrzymaną za opłaconą fakturę, gdy różni się ona od kwoty faktury, oraz wymienia faktury rozliczone na kwotę mniejszą niż ich własna.
 
 **Zmiany**
@@ -140,7 +140,7 @@ export const current = VersionInfo.of({
 **Nouveautés**
 
 - Action Libérer un paiement, pour un paiement que votre nœud ne terminera jamais. La page Système liste les paiements en cours.
-- Autoriser les envois propose deux limites facultatives (paiements en cours simultanés et durée d'attente d'un paiement par une application) et s'ouvre sur les plafonds en vigueur. Son interrupteur Envois activés s'ouvre désormais désactivé, sauf si l'envoi est déjà activé.
+- Autoriser les envois s'appelle désormais Configurer les envois. L'action propose deux limites facultatives (paiements en cours simultanés et durée d'attente d'un paiement par une application) et s'ouvre sur les plafonds en vigueur. Son interrupteur Envois activés s'ouvre désormais désactivé, sauf si l'envoi est déjà activé.
 - La page d'une identité affiche le montant reçu pour une facture réglée lorsqu'il diffère du montant de la facture, et liste les factures réglées pour moins que leur montant.
 
 **Changements**

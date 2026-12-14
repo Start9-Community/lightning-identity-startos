@@ -1,7 +1,7 @@
 export const DEFAULT_LANG = 'en_US'
 
 const dict = {
-  'Authorize Sending': 0,
+  'Configure Sending': 0,
   'Enable Nostr Wallet Connect payments from your node, with hard caps the guard enforces on every payment it makes, or change those caps. Disabling and lowering can also be done in the Admin UI; enabling and raising only here.': 1,
   'While sending is enabled, apps paired over NWC with the pay_invoice permission can spend from your node up to these caps.': 2,
   'Sending enabled': 3,

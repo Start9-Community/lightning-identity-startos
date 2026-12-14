@@ -35,7 +35,7 @@
 </table>
 <h3>Sending</h3>
 <p>{{if .SendingEnabled}}<span class="ok">On.</span>{{else}}Off.{{end}} <span class="mut">Payments are made by the guard, which checks the caps and then calls LND itself. The part of the service that the internet and wallet apps talk to holds no credential that can pay.</span></p>
-{{if and .MaxInFlight .PayWaitSeconds}}<p class="mut">At most {{.MaxInFlight}} payments in flight at once. A wallet is told its payment is still in flight after {{.PayWaitSeconds}} seconds without a result. Both are set with the caps, by the Authorize Sending action in StartOS.</p>{{end}}
+{{if and .MaxInFlight .PayWaitSeconds}}<p class="mut">At most {{.MaxInFlight}} payments in flight at once. A wallet is told its payment is still in flight after {{.PayWaitSeconds}} seconds without a result. Both are set with the caps, by the Configure Sending action in StartOS.</p>{{end}}
 {{if .InFlight}}<table>
 <tr><th>Payments in flight</th><th>Held (sats, with fee limit)</th><th>Since</th></tr>
 {{range .InFlight}}<tr><td class="mono">{{.Hash}}</td><td>{{.Sats}}</td><td>{{.Since}}{{if .Carried}} <span class="warn">(from before the update)</span>{{end}}</td></tr>

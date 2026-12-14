@@ -120,7 +120,7 @@ type Config struct {
 	// PayWait is how long a `pay` request waits for LND's verdict before it
 	// is answered "in flight", and MaxPaymentsInFlight how many payments
 	// the guard has unresolved at once, one more being refused, where the
-	// operator has set neither with Authorize Sending. Zero means
+	// operator has set neither with Configure Sending. Zero means
 	// DefaultPayWait and DefaultPaymentsInFlight.
 	PayWait             time.Duration
 	MaxPaymentsInFlight int
@@ -152,7 +152,7 @@ type Status struct {
 	Max24hMsat     int64 `json:"max_24h_msat"`
 	// SendingConfigured: the operator has asked something of this guard at
 	// some time, so sending off and caps of zero are what they chose and
-	// not merely what a new guard starts with. The Authorize Sending form
+	// not merely what a new guard starts with. The Configure Sending form
 	// opens on what is in force only then, and on its defaults otherwise.
 	SendingConfigured bool  `json:"sending_configured"`
 	Spent24hMsat      int64 `json:"spent_24h_msat"`
