@@ -91,6 +91,29 @@ func TestPublishedSendingPolicy(t *testing.T) {
 		}
 	}
 	assertPublished(g, false)
+	// Nothing has been asked of this guard: sending off and caps of zero are
+	// where it starts, not what anyone chose.
+	if g.snapshot().SendingConfigured {
+		t.Fatal("a new guard says its sending policy was set by the operator")
+	}
+	// A cap above zero, or sending on, says it was, with or without a
+	// request on record.
+	for _, set := range []func(on bool){
+		func(on bool) { g.state.SendingEnabled = on },
+		func(on bool) { g.state.MaxPaymentMsat = map[bool]int64{true: 1}[on] },
+		func(on bool) { g.state.Max24hMsat = map[bool]int64{true: 1}[on] },
+	} {
+		g.stateMu.Lock()
+		set(true)
+		g.stateMu.Unlock()
+		configured := g.snapshot().SendingConfigured
+		g.stateMu.Lock()
+		set(false)
+		g.stateMu.Unlock()
+		if !configured || g.snapshot().SendingConfigured {
+			t.Fatalf("a guard with one figure of its policy set: configured %v, and %v once it was unset", configured, g.snapshot().SendingConfigured)
+		}
+	}
 	for i, enabled := range []bool{true, false, true} {
 		a := Authorization{ID: strconv.Itoa(i), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), Enabled: enabled, MaxPaymentMsat: 60_000, Max24hMsat: 120_000}
 		raw, err := json.Marshal(a)
@@ -113,6 +136,19 @@ func TestPublishedSendingPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertPublished(g, false)
+	// Off, and with both caps lowered to nothing, it reads as a new guard
+	// does in every figure, and is still told apart from one.
+	if err := g.LowerCaps(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if st := g.snapshot(); !st.SendingConfigured || st.SendingEnabled || st.MaxPaymentMsat != 0 || st.Max24hMsat != 0 {
+		t.Fatalf("after the operator turned sending off and lowered both caps to zero: %+v", st)
+	}
+	if g, err = New(cfg); err != nil {
+		t.Fatal(err)
+	} else if !g.snapshot().SendingConfigured {
+		t.Fatal("after a restart the guard no longer says its policy was set by the operator")
+	}
 }
 
 // The guard remembers how the payments it made ended for thirty days, and no

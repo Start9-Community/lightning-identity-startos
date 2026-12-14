@@ -46,6 +46,10 @@ type fakeNode struct {
 	// record's index and creation time. LND gives it new ones; the guard
 	// must not depend on that.
 	keepFirst bool
+	// afterRecord, when set, is called once the node has read a record to
+	// answer a lookup with and before the answer is given: what the guard
+	// is shown is then a moment old, as anything read from LND is.
+	afterRecord func(hash string)
 	// sendErr, when set, is what the next SendPaymentV2 is answered with
 	// although the payment begins all the same: an error that is not LND's
 	// handler's, whatever its code. With sendErrFirst the error comes at
@@ -269,7 +273,14 @@ func (t nodeTrackStream) Recv() (*lnrpc.Payment, error) {
 	if down {
 		return nil, status.Error(codes.Unavailable, "connection refused")
 	}
-	if p := t.n.record(t.hash); p != nil {
+	p := t.n.record(t.hash)
+	t.n.mu.Lock()
+	after := t.n.afterRecord
+	t.n.mu.Unlock()
+	if after != nil {
+		after(t.hash)
+	}
+	if p != nil {
 		return p, nil
 	}
 	return nil, status.Error(codes.NotFound, "payment isn't initiated")
@@ -1399,5 +1410,80 @@ func nothingExceedsTheCap(t *testing.T, seed int64, topPayment, top24h int64) {
 	t.Logf("seed %d: the node was sent %d payments and paid %d msat; the operator released %d, of which the node then paid %d; %d msat of records deleted; %d msat counted for payments the node has no record of", seed, node.sent(), node.exposure()+forgotten, releases, paidAfter, forgotten, unresolved)
 	if _, s := g.used(); s-unresolved != node.exposure()+forgotten {
 		t.Fatalf("seed %d: at the end the guard has booked %d msat and the node paid %d", seed, s-unresolved, node.exposure()+forgotten)
+	}
+}
+
+// One hash has one payment under it. The lookup claim keeps two admissions
+// apart; the reservation itself refuses a second all the same, and says that
+// nothing new was reserved, so that no second call is made to LND.
+func TestAHashIsReservedOnce(t *testing.T) {
+	node := newFakeNode()
+	g := newPayGuard(t, t.TempDir(), node, 60_000, 500_000, nil)
+	hash := hashOf("ab")
+	first, _, fresh := g.reservePayment(hash, 10_100, mark{})
+	if first == nil || !fresh {
+		t.Fatalf("the first reservation: %v, fresh %v", first, fresh)
+	}
+	again, res, fresh := g.reservePayment(hash, 10_100, mark{})
+	if again != first || fresh || res.Status != "" {
+		t.Fatalf("a second reservation of the same hash: %p (first %p), fresh %v, %+v", again, first, fresh, res)
+	}
+	if reserved, _ := g.used(); reserved != 10_100 {
+		t.Fatalf("reserved %d msat for one payment of 10100", reserved)
+	}
+	// And one the operator released is refused, not reserved again.
+	g.stateMu.Lock()
+	first.released, first.was, first.msat = true, first.msat, 0
+	g.stateMu.Unlock()
+	if p, res, fresh := g.reservePayment(hash, 10_100, mark{}); p != nil || fresh || res.Status != PayRefused {
+		t.Fatalf("a reservation over a released payment: %v, fresh %v, %+v", p, fresh, res)
+	}
+}
+
+// A reservation that cannot be written down is refused, and leaves the books
+// as they were: what the guard knew of an earlier attempt at the invoice is
+// still what it answers, and what it had seen of the node's record of that
+// attempt does not count for the next one.
+func TestAReservationThatCannotBeWrittenChangesNothing(t *testing.T) {
+	node := newFakeNode()
+	dir := t.TempDir()
+	g := newPayGuard(t, dir, node, 60_000, 500_000, nil)
+	inv, hash := mkInvoice(10_000, "q")
+	if res := g.pay(inv, 0, 100); res.Status != PayFailed {
+		t.Fatalf("the first attempt: %+v", res)
+	}
+	// A new attempt is reserved, and the watch kept on the old record ends.
+	held, hhash := mkInvoice(10_000, "h")
+	g.stateMu.Lock()
+	g.quiet[hhash] = &quiet{since: time.Now().Add(-time.Hour)}
+	g.stateMu.Unlock()
+	if res := g.pay(held, 0, 100); res.Status != PayInFlight {
+		t.Fatalf("a held payment: %+v", res)
+	}
+	g.stateMu.Lock()
+	watched := g.quiet[hhash] != nil
+	g.stateMu.Unlock()
+	if watched {
+		t.Fatal("what was seen of an earlier record is still counted for a new attempt")
+	}
+	// Now the state cannot be written: its directory is a file.
+	blocked := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.stateMu.Lock()
+	g.cfg.StateDir = blocked
+	g.stateMu.Unlock()
+	if res := g.pay(inv, 0, 100); res.Status != PayRefused || !strings.Contains(res.Reason, "cannot record") {
+		t.Fatalf("a payment whose reservation cannot be written: %+v", res)
+	}
+	if res := g.Payment(hash); res.Status != PayFailed {
+		t.Fatalf("what the guard says of the earlier attempt afterwards: %+v", res)
+	}
+	if reserved, _ := g.used(); reserved != 10_100 {
+		t.Fatalf("reserved %d msat, want only the held payment's 10100", reserved)
+	}
+	if node.sent() != 2 {
+		t.Fatalf("the node was sent %d payments, want the first two only", node.sent())
 	}
 }

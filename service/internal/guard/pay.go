@@ -336,35 +336,44 @@ func (g *Guard) startPayment(ctx context.Context, conn *lndgrpc.Conn, hash strin
 	case u.GetStatus() != lnrpc.Payment_FAILED:
 		return nil, refused("guard: this node has already paid, or is paying, this invoice")
 	}
-	p, res := g.reservePayment(hash, total, markOf(u))
-	if p != nil {
+	p, res, fresh := g.reservePayment(hash, total, markOf(u))
+	if fresh {
 		go g.runPayment(p, conn, send)
 	}
 	return p, res
 }
 
 // reservePayment durably holds the total before dispatch. The caller owns the lookup.
-func (g *Guard) reservePayment(hash string, total int64, before mark) (*payment, PayResult) {
+// fresh reports that p is a new reservation, for which no call has been made yet.
+func (g *Guard) reservePayment(hash string, total int64, before mark) (p *payment, res PayResult, fresh bool) {
 	g.stateMu.Lock()
 	defer g.stateMu.Unlock()
+	// The lookup claim keeps two admissions of one hash apart. This is the
+	// backstop: whatever became of the claim, a hash that has a payment
+	// under it is never given a second one, and no second call is made.
+	if held, answer := g.heldLocked(hash); held != nil {
+		return held, PayResult{}, false
+	} else if answer != nil {
+		return nil, *answer, false
+	}
 	now := time.Now()
 	if !g.state.SendingEnabled {
-		return nil, refused("guard: sending is disabled")
+		return nil, refused("guard: sending is disabled"), false
 	}
 	if g.state.MaxPaymentMsat <= 0 || g.state.Max24hMsat <= 0 {
-		return nil, refused("guard: spending caps are zero")
+		return nil, refused("guard: spending caps are zero"), false
 	}
 	if total > g.state.MaxPaymentMsat {
-		return nil, refused(fmt.Sprintf("guard: payment of %d msat (with fee limit) exceeds the per-payment cap of %d msat", total, g.state.MaxPaymentMsat))
+		return nil, refused(fmt.Sprintf("guard: payment of %d msat (with fee limit) exceeds the per-payment cap of %d msat", total, g.state.MaxPaymentMsat)), false
 	}
 	if n := g.inFlightLocked(); n >= g.maxPaymentsInFlightLocked() {
-		return nil, refused(fmt.Sprintf("guard: %d payments are in flight already", n))
+		return nil, refused(fmt.Sprintf("guard: %d payments are in flight already", n)), false
 	}
 	used := g.spentLocked(now) + g.reservedLocked()
 	if used+total > g.state.Max24hMsat {
-		return nil, refused(fmt.Sprintf("guard: payment of %d msat would exceed the 24-hour cap (%d of %d msat already used)", total, used, g.state.Max24hMsat))
+		return nil, refused(fmt.Sprintf("guard: payment of %d msat would exceed the 24-hour cap (%d of %d msat already used)", total, used, g.state.Max24hMsat)), false
 	}
-	p := &payment{hash: hash, msat: total, at: now, live: true, before: before, done: make(chan struct{})}
+	p = &payment{hash: hash, msat: total, at: now, live: true, before: before, done: make(chan struct{})}
 	g.payments[hash] = p
 	previous, hadOutcome := g.state.Outcomes[hash]
 	delete(g.state.Outcomes, hash)
@@ -374,11 +383,11 @@ func (g *Guard) reservePayment(hash string, total int64, before mark) (*payment,
 			g.state.Outcomes[hash] = previous
 		}
 		g.log.Error("guard: cannot persist reservation", "err", err)
-		return nil, refused("guard: cannot record the payment; refusing it")
+		return nil, refused("guard: cannot record the payment; refusing it"), false
 	}
 	delete(g.quiet, hash)
 	g.log.Info("guard: payment reserved", "msat", total, "hash", hash)
-	return p, PayResult{}
+	return p, PayResult{}, true
 }
 
 // heldLocked is what the guard already has under a hash: a payment it is

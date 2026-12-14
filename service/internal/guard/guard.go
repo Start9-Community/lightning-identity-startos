@@ -150,8 +150,13 @@ type Status struct {
 	SendingEnabled bool  `json:"sending_enabled"`
 	MaxPaymentMsat int64 `json:"max_payment_msat"`
 	Max24hMsat     int64 `json:"max_24h_msat"`
-	Spent24hMsat   int64 `json:"spent_24h_msat"`
-	ReservedMsat   int64 `json:"reserved_msat"`
+	// SendingConfigured: the operator has asked something of this guard at
+	// some time, so sending off and caps of zero are what they chose and
+	// not merely what a new guard starts with. The Authorize Sending form
+	// opens on what is in force only then, and on its defaults otherwise.
+	SendingConfigured bool  `json:"sending_configured"`
+	Spent24hMsat      int64 `json:"spent_24h_msat"`
+	ReservedMsat      int64 `json:"reserved_msat"`
 	// PaymentsInFlight are the payments the guard is making and has not
 	// seen the end of: what ReservedMsat is made of.
 	PaymentsInFlight []PaymentInFlight `json:"payments_in_flight,omitempty"`
@@ -386,6 +391,7 @@ func (g *Guard) refreshSpendStatus() {
 	now := time.Now()
 	enabled, maxP, max24, spent, reserved := g.state.SendingEnabled, g.state.MaxPaymentMsat, g.state.Max24hMsat, g.spentLocked(now), g.reservedLocked()
 	wait, most, since := g.payWaitLocked(), g.maxPaymentsInFlightLocked(), g.recordSinceLocked(now)
+	configured := enabled || maxP > 0 || max24 > 0 || len(g.state.Applied) > 0
 	var inFlight []PaymentInFlight
 	for _, p := range g.payments {
 		inFlight = append(inFlight, PaymentInFlight{Hash: p.hash, Msat: p.msat, At: p.at, Released: p.released, Carried: p.carried && !p.released})
@@ -402,6 +408,7 @@ func (g *Guard) refreshSpendStatus() {
 	sort.Slice(inFlight, func(i, j int) bool { return inFlight[i].At.Before(inFlight[j].At) })
 	g.update(func(s *Status) {
 		s.SendingEnabled, s.MaxPaymentMsat, s.Max24hMsat, s.Spent24hMsat, s.ReservedMsat = enabled, maxP, max24, spent, reserved
+		s.SendingConfigured = configured
 		s.PaymentsInFlight, s.Unresolved = inFlight, unresolved
 		s.PayWaitSeconds, s.MaxPaymentsInFlight, s.PaymentsSince = int(wait/time.Second), most, since
 		if news != nil {

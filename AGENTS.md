@@ -86,7 +86,10 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   LND may have made the payment and its record been deleted: the amount stays counted
   and the payment is `unresolved`, for the operator.
 - LND keeps one record per payment hash. Automatic reconciliation and Release Payment
-  use `payment.recordRelation` to identify the attempt a record belongs to. A payment
+  use `payment.recordRelation` to identify the attempt a record belongs to. One of the two
+  looks at a hash at a time (`claimAttemptLookup`), a release decides only on what is
+  under the hash when it decides, and `reservePayment` refuses a second payment under a
+  hash whatever became of the claim. A payment
   the guard makes carries the mark of the record that was there before it asked; a
   record with that mark is not its own. Only a payment taken over from before 0.2.0:0
   goes by the record's creation time.

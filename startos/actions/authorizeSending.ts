@@ -109,6 +109,11 @@ export const authorizeSending = sdk.Action.withInput(
   // Prefill preserves disabled sending and zero caps.
   async () => {
     const status = await readGuardStatus()
+    // A new guard reports sending off and both caps at zero, and that is
+    // nothing an operator chose: the form then opens on its defaults, as a
+    // first authorization should. Once anything has been asked of the guard
+    // (sending_configured), off and zero are shown as they are.
+    const neverAuthorized = status?.sending_configured === false
     const whole = (v: unknown, min: number, max: number) =>
       typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max
         ? v
@@ -119,11 +124,15 @@ export const authorizeSending = sdk.Action.withInput(
         : undefined
     const inForce = {
       enabled:
-        typeof status?.sending_enabled === 'boolean'
+        typeof status?.sending_enabled === 'boolean' && !neverAuthorized
           ? status.sending_enabled
           : undefined,
-      maxPaymentSat: sats(status?.max_payment_msat, maxPaymentSat),
-      max24hSat: sats(status?.max_24h_msat, max24hSat),
+      maxPaymentSat: neverAuthorized
+        ? undefined
+        : sats(status?.max_payment_msat, maxPaymentSat),
+      max24hSat: neverAuthorized
+        ? undefined
+        : sats(status?.max_24h_msat, max24hSat),
       maxPaymentsInFlight: whole(
         status?.max_payments_in_flight,
         inFlight.min,

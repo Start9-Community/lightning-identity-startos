@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -440,6 +441,15 @@ func TestTheOperatorSettlesAPaymentTheGuardNeverHeld(t *testing.T) {
 			t.Fatalf("%s: %+v", h[:4], res)
 		}
 	}
+	// Each is the operator's word about a payment the guard did not make,
+	// and is written down as that.
+	g.stateMu.Lock()
+	for _, h := range []string{failed, never, stuck} {
+		if !g.state.Outcomes[h].Vouched {
+			t.Errorf("%s: put down as failed, and not as vouched for by the operator", h[:4])
+		}
+	}
+	g.stateMu.Unlock()
 	if out := r.release(held); out.Released || !strings.Contains(out.Result, "HTLC") {
 		t.Fatalf("held: %+v", out)
 	}
@@ -663,5 +673,83 @@ func TestReleaseWaitsForAdmissionLookup(t *testing.T) {
 	g.applyRelease(context.Background())
 	if out := r.last(); out == nil || !out.Released {
 		t.Fatalf("queued release was not applied: %+v", out)
+	}
+}
+
+// What the guard reads from LND is a moment old when it decides. If the
+// payment under the hash is no longer the one it asked about, the record
+// read says nothing of what is there now: nothing is decided, the request
+// stays, and the next look decides on what it finds.
+func TestAReleaseDecidesNothingOnAStaleRead(t *testing.T) {
+	short(t, 0, 0, 0)
+	node := newFakeNode()
+	g := newPayGuard(t, t.TempDir(), node, 60_000, 500_000, func(c *Config) { c.LookupAfter = time.Hour })
+	r := &releaseRig{t: t, g: g}
+	inv, hash := mkInvoice(20_000, "h")
+	g.pay(inv, 0, 200)
+	node.breakStreams()
+	eventually(t, "the guard to lose the stream", func() bool {
+		g.stateMu.Lock()
+		defer g.stateMu.Unlock()
+		return !g.payments[hash].live
+	})
+	node.dropHTLC(hash) // in flight with nothing out: what a release is for
+	g.stateMu.Lock()
+	p := g.payments[hash]
+	g.stateMu.Unlock()
+
+	// While the guard is being answered, the payment ends: paid.
+	var once sync.Once
+	node.mu.Lock()
+	node.afterRecord = func(string) {
+		once.Do(func() {
+			g.endPayment(p, PayResult{Status: PaySucceeded, PaymentHash: hash, Preimage: "00", ValueMsat: 20_000, FeeMsat: 100})
+		})
+	}
+	node.mu.Unlock()
+	r.write(hash, time.Hour)
+	g.applyRelease(context.Background())
+	if _, err := os.Stat(g.releasePath()); err != nil {
+		t.Fatalf("the request was consumed on a record read for a payment that has since ended: %v", err)
+	}
+	if res := g.Payment(hash); res.Status != PaySucceeded || res.ValueMsat != 20_000 {
+		t.Fatalf("a payment that succeeded while a release was being decided: %+v", res)
+	}
+	if reserved, spent := g.used(); reserved != 0 || spent != 20_100 {
+		t.Fatalf("reserved %d, spent %d; want 0 and 20100", reserved, spent)
+	}
+	g.stateMu.Lock()
+	watched := g.payments[hash] != nil
+	g.stateMu.Unlock()
+	if watched {
+		t.Fatal("a payment that has ended was put back as one released and watched")
+	}
+	// The next look finds it settled, and says so.
+	g.applyRelease(context.Background())
+	if out := r.last(); out == nil || out.Released || !strings.Contains(out.Result, "already has this payment as succeeded") {
+		t.Fatalf("the request on the next look: %+v", out)
+	}
+}
+
+// A record of the attempt the guard holds is something of that payment: an
+// earlier look that found nothing no longer counts towards the two that say
+// LND has nothing of it, whoever's look it was.
+func TestARecordSeenForAReleaseEndsAnAbsence(t *testing.T) {
+	node := newFakeNode()
+	g := newPayGuard(t, t.TempDir(), node, 60_000, 500_000, func(c *Config) { c.LookupAfter = time.Hour })
+	hash := hashOf("ab")
+	node.plant(hash, 10_000, lnrpc.Payment_IN_FLIGHT, time.Now())
+	p := &payment{hash: hash, msat: 10_100, at: time.Now(), absentAt: time.Now().Add(-2 * time.Hour), done: make(chan struct{})}
+	g.stateMu.Lock()
+	g.payments[hash] = p
+	g.stateMu.Unlock()
+	if out := (&releaseRig{t: t, g: g}).release(hash); out.Released {
+		t.Fatalf("a payment a minute old: %+v", out)
+	}
+	g.stateMu.Lock()
+	absent := !p.absentAt.IsZero()
+	g.stateMu.Unlock()
+	if absent {
+		t.Fatal("the guard still counts a look that found nothing, after seeing the payment's record")
 	}
 }
