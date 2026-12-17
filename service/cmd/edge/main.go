@@ -18,6 +18,7 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/relay"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/site"
 )
 
 func main() {
@@ -33,6 +34,11 @@ func main() {
 	coreSock := httpx.Env("CORE_SOCKET", "/run/lightning-identity/core/edge-core.sock")
 	dataDir := httpx.Env("EDGE_DATA", "/edge")
 	sitesDir := httpx.Env("SITES_DIR", "")
+	sharedSites, err := site.ParseShared(httpx.Env("SHARED_SITES", ""))
+	if err != nil {
+		logger.Error("edge", "err", err)
+		os.Exit(1)
+	}
 
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		logger.Error("edge data dir", "err", err)
@@ -75,6 +81,7 @@ func main() {
 		Core:              &ipc.Client{Path: coreSock, Timeout: 20 * time.Second},
 		Relay:             rl,
 		SitesDir:          sitesDir,
+		SharedSites:       sharedSites,
 		Log:               logger,
 		InvoicesPerMinute: httpx.EnvInt("EDGE_INVOICES_PER_MINUTE", 60),
 		RequestsPerMinute: httpx.EnvInt("EDGE_REQUESTS_PER_MINUTE", edge.DefaultRequestsPerMinute),
@@ -96,7 +103,7 @@ func main() {
 		defer c()
 		_ = hs.Shutdown(shutdownCtx)
 	}()
-	logger.Info("edge: listening", "addr", listen, "sites", sitesDir != "", "domains", doc.Domains)
+	logger.Info("edge: listening", "addr", listen, "sites", sitesDir != "", "shared_sites", len(sharedSites), "domains", doc.Domains)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("edge", "err", err)
 		os.Exit(1)

@@ -19,6 +19,9 @@ export const manifest = setupManifest({
   // password hash, which no process inside the container should read as a
   // file.
   volumes: ['main', 'startos'],
+  // Asks for nothing by itself: a volume the operator grants can be chosen
+  // as a domain's site, and is then mounted read-only into edge alone.
+  sharedVolumes: true,
   images: {
     'lightning-identity': {
       // One image, three binaries (edge, core, guard), built from ./Dockerfile.

@@ -10,6 +10,13 @@ import { hostOf, publicDomains } from './domains'
 import { storeJson } from './fileModels/store.json'
 import { i18n } from './i18n'
 import { sdk } from './sdk'
+import {
+  isFolderPath,
+  mountSharedSites,
+  planSharedSites,
+  sharedSitesEnv,
+  sharedSitesHealth,
+} from './sharedSites'
 import { adminPort, paths, publicPort, uids } from './utils'
 
 const imageId = 'lightning-identity'
@@ -35,6 +42,15 @@ export const main = sdk.setupMain(async ({ effects }) => {
   const adminPasswordHash = await storeJson
     .read((s) => s.adminPasswordHash)
     .const(effects)
+  // The domains whose site is a folder on a shared volume. One that has
+  // left the interface keeps its setting and gets no mount. A folder not
+  // in the form the action stores is not passed on: edge refuses to start
+  // on one.
+  const sharedSites = (
+    (await storeJson.read((s) => s.sharedSites).const(effects)) ?? []
+  ).filter(
+    (s) => domains.some((d) => d.domain === s.domain) && isFolderPath(s.path),
+  )
 
   // LND's REST port over the bridge (startos.internal:<port>, the name
   // StartOS gives the bridge). Null until LND has unlocked and bound it; the
@@ -82,6 +98,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
       .mountVolume(vol('sites', '/sites', true)),
     'edge',
   )
+  // Where the volumes those sites are on will be mounted: in edge alone.
+  const siteMounts = await planSharedSites(effects, sharedSites)
   const coreSub = sdk.SubContainer.of(
     effects,
     { imageId },
@@ -219,6 +237,20 @@ export const main = sdk.setupMain(async ({ effects }) => {
         // while LND is still locked and no credential exists yet.
         requires: ['prepare'],
       })
+      // Mounts the shared volumes that sites are on into edge's container,
+      // read-only, before edge starts; nothing to do while there are none.
+      // After `prepare`: it is what first creates that container, whose own
+      // mounts need their folders.
+      .addOneshot('site-volumes', {
+        subcontainer: edgeSub,
+        exec: {
+          fn: async (sub) => {
+            await mountSharedSites(sub, siteMounts)
+            return null
+          },
+        },
+        requires: ['prepare'],
+      })
       .addDaemon('edge', {
         subcontainer: edgeSub,
         exec: {
@@ -230,6 +262,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
             IDENTITIES_DIR: '/identities',
             CORE_SOCKET: paths.edgeSocket,
             SITES_DIR: '/sites',
+            ...(siteMounts.length > 0 && {
+              SHARED_SITES: sharedSitesEnv(siteMounts),
+            }),
           },
         },
         ready: {
@@ -242,7 +277,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
               errorMessage: i18n('The public endpoints are not serving'),
             }),
         },
-        requires: ['core'],
+        requires: ['core', 'site-volumes'],
       })
       // Not a daemon: what the operator has to do next when there is no
       // domain yet. The service runs without one (the Admin UI has to, to
@@ -268,5 +303,22 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
         requires: [],
       })
+      // Only while a site is on a shared volume: what is served from where,
+      // or what keeps a site from being served.
+      .addHealthCheck('shared-sites', () =>
+        siteMounts.length === 0
+          ? null
+          : {
+              ready: {
+                display: i18n('Sites on shared volumes'),
+                // The folder is the operator's to fill at any time, so this
+                // looks again, but not on every tick: each look runs a
+                // command in edge's container.
+                trigger: sdk.trigger.cooldownTrigger(30_000),
+                fn: () => sharedSitesHealth(edgeSub, siteMounts),
+              },
+              requires: ['edge'],
+            },
+      )
   )
 })

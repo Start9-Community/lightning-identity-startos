@@ -143,8 +143,8 @@ func TestPerClientLimit(t *testing.T) {
 	}
 }
 
-// The site folder changes while edge runs (the Upload Site and Remove Site
-// actions); edge follows it without a restart, and never serves a hidden
+// The site folder changes while edge runs (the Configure Sites action);
+// edge follows it without a restart, and never serves a hidden
 // path from it.
 func TestSiteFollowsTheFolder(t *testing.T) {
 	s, _, _ := testServer(t)

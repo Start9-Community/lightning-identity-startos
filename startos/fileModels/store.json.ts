@@ -11,6 +11,18 @@ const shape = z.looseObject({
   primaryUrl: z.string().optional().catch(undefined),
   /** scrypt hash of the admin password; the password itself is never stored. */
   adminPasswordHash: z.string().optional().catch(undefined),
+  /**
+   * The domains whose site is a folder on a shared volume and not an
+   * uploaded one: the volume's id, which outlives a rename, and the folder
+   * inside it ('' for the volume itself). A list, so that a write replaces
+   * it whole. See startos/sharedSites.ts.
+   */
+  sharedSites: z
+    .array(
+      z.object({ domain: z.string(), volume: z.string(), path: z.string() }),
+    )
+    .optional()
+    .catch(undefined),
 })
 
 /**

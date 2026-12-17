@@ -17,6 +17,7 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/ipc"
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/lnurl"
+	"github.com/Start9-Community/lightning-identity-startos/service/internal/site"
 )
 
 // twoDomains is an edge serving a.example and b.example. alice is on both,
@@ -305,6 +306,152 @@ func TestOneDomainAnswersForAnyHost(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &res)
 		if rec.Code != 200 || res.Callback != "https://pay.example/lnurlp/alice/callback" {
 			t.Errorf("host %q: %d %+v", host, rec.Code, res)
+		}
+	}
+}
+
+// A domain whose site is a folder on a shared volume serves that folder and
+// nothing else: not the uploaded folder of the same name, not the rest of
+// the volume, and not what a link on the volume points at.
+func TestSiteOnASharedVolume(t *testing.T) {
+	td := newTwoDomains(t, 1000)
+	base := t.TempDir()
+	vol := filepath.Join(base, "volume")
+	put := func(root, rel, body string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(body, "->") {
+			if err := os.Symlink(body[2:], p); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const defaultPage = "Lightning addresses are served from this domain."
+	put(td.sites, "a.example/index.html", "uploaded A")
+	put(td.sites, "a.example/old.html", "uploaded only")
+	put(td.sites, "b.example/index.html", "uploaded B")
+	put(base, "identities.json", "beside the volume")
+	put(vol, "photos/me.jpg", "private")
+	put(vol, "web/about.html", "about")
+	put(vol, "web/.env", "SECRET=1")
+	put(vol, "web/.well-known/security.txt", "Contact: me")
+	put(vol, "web/leak.json", "->../../identities.json")
+	put(vol, "web/abs.json", "->"+filepath.Join(base, "identities.json"))
+	put(vol, "web/photos", "->../photos")
+	put(vol, "web/uploaded", "->"+filepath.Join(td.sites, "b.example"))
+	srv := New(Options{Identities: td.o.Identities, Core: td.o.Core, Log: td.o.Log, SitesDir: td.sites, RequestsPerMinute: 10000,
+		SharedSites: map[string]site.Shared{"a.example": {Volume: vol, Path: "web"}}})
+	as := func(host, path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Host = host
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// No index.html on the volume yet: the default page, and neither the
+	// folder's other files nor the uploaded site.
+	if rec := as("a.example", "/"); rec.Code != 200 || !strings.Contains(rec.Body.String(), defaultPage) {
+		t.Errorf("a shared folder without an index: %d %q", rec.Code, rec.Body.String())
+	}
+	for _, path := range []string{"/about.html", "/old.html"} {
+		if rec := as("a.example", path); rec.Code != 404 {
+			t.Errorf("%s before the site exists: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	put(vol, "web/index.html", "shared A")
+	for path, want := range map[string]string{"/": "shared A", "/about.html": "about", "/.well-known/security.txt": "Contact: me"} {
+		if rec := as("a.example", path); rec.Code != 200 || rec.Body.String() != want {
+			t.Errorf("%s: %d %q, want %q", path, rec.Code, rec.Body.String(), want)
+		}
+	}
+	for _, path := range []string{"/old.html", "/.env", "/leak.json", "/abs.json", "/photos/me.jpg", "/photos/", "/uploaded/index.html", "/uploaded/", "/../photos/me.jpg", "/..%2fphotos/me.jpg"} {
+		rec := as("a.example", path)
+		for _, leaked := range []string{"beside the volume", "private", "uploaded", "SECRET"} {
+			if strings.Contains(rec.Body.String(), leaked) {
+				t.Errorf("%s leaked %q", path, leaked)
+			}
+		}
+		if rec.Code == 200 {
+			t.Errorf("%s: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+	// A link out of the folder is simply not there.
+	for _, path := range []string{"/leak.json", "/abs.json", "/photos/me.jpg", "/photos/", "/uploaded/"} {
+		if rec := as("a.example", path); rec.Code != 404 {
+			t.Errorf("%s: %d, want 404", path, rec.Code)
+		}
+	}
+	// The other domain still has its uploaded site, and none of the volume.
+	if rec := as("b.example", "/"); rec.Code != 200 || rec.Body.String() != "uploaded B" {
+		t.Errorf("b.example /: %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := as("b.example", "/about.html"); rec.Code != 404 {
+		t.Errorf("b.example served the shared folder: %d", rec.Code)
+	}
+	// The LNURL endpoints are served alongside it.
+	if rec := as("a.example", "/.well-known/lnurlp/alice"); rec.Code != 200 {
+		t.Errorf("lnurlp beside a shared site: %d", rec.Code)
+	}
+
+	// The volume goes away (a drive unplugged, a share offline): the default
+	// page, not the uploaded site that was there before.
+	if err := os.Rename(vol, vol+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := as("a.example", "/"); rec.Code != 200 || !strings.Contains(rec.Body.String(), defaultPage) {
+		t.Errorf("with the volume away: %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := as("a.example", "/old.html"); rec.Code != 404 {
+		t.Errorf("with the volume away, the uploaded site was served: %d", rec.Code)
+	}
+	// The folder becomes a link out of the volume: not a site.
+	if err := os.Rename(vol+".away", vol); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(vol, "web"), filepath.Join(vol, "web.real")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(td.sites, "b.example"), filepath.Join(vol, "web")); err != nil {
+		t.Fatal(err)
+	}
+	if rec := as("a.example", "/"); rec.Code != 200 || !strings.Contains(rec.Body.String(), defaultPage) {
+		t.Errorf("a folder that is a link out of the volume: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// An uploaded site's folder can be filled by hand, so a link in it is held
+// to the folder as well.
+func TestUploadedSiteKeepsToItsFolder(t *testing.T) {
+	td := newTwoDomains(t, 1000)
+	for rel, body := range map[string]string{"a.example/index.html": "site A", "b.example/index.html": "site B", "secret.txt": "beside the sites"} {
+		p := filepath.Join(td.sites, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"up.txt": "../secret.txt", "other": "../b.example", "same.html": "index.html"} {
+		if err := os.Symlink(target, filepath.Join(td.sites, "a.example", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := td.as("a.example", "/same.html"); rec.Code != 200 || rec.Body.String() != "site A" {
+		t.Errorf("a link inside the folder: %d %q", rec.Code, rec.Body.String())
+	}
+	for _, path := range []string{"/up.txt", "/other/index.html", "/other/"} {
+		if rec := td.as("a.example", path); rec.Code == 200 || strings.Contains(rec.Body.String(), "beside") || strings.Contains(rec.Body.String(), "site B") {
+			t.Errorf("%s: %d %q", path, rec.Code, rec.Body.String())
 		}
 	}
 }

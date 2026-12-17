@@ -19,7 +19,7 @@ Lightning Identity gives an LND node **Lightning Addresses**, **Nostr NIP-05 nam
 - **Sending payments only when authorized:** Receiving works from the start. Sending is off until the operator authorizes it in StartOS, under per-payment and 24-hour caps enforced by a separate guard process, which is the only part of the service that can pay.
 - **Nothing else to run:** Includes a specialized Nostr relay for wallet traffic and zap receipts.
 - **Several domains:** Every public domain on the Public interface is served, and each identity lives on one of them, so `alice@a.example` and `alice@b.example` are two identities.
-- **Static site option:** Serves a static website at the root of each public domain, uploaded as a zip archive through a StartOS action.
+- **Static site option:** Serves a static website at the root of each public domain, uploaded as a zip archive through a StartOS action or read from a folder on a StartOS shared volume.
 
 This is a native StartOS service: this repository is both the package and the upstream. It is designed around one rule: **the process that faces the internet holds no credentials, and the process that holds LND's admin macaroon listens on nothing.**
 
@@ -59,10 +59,11 @@ One image, built from `./Dockerfile`: three static Go binaries (`edge`, `core`, 
 | Subcontainer | Runs                           | User    | Purpose                                                                         |
 | ------------ | ------------------------------ | ------- | ------------------------------------------------------------------------------- |
 | `prepare`    | `prepare-volume.sh` (oneshot)  | `root`  | Lays out and chowns the volume subpaths before every start; moves a site from before sites were per domain (`site/`) to `sites/<legacy domain>/` |
+| `site-volumes` | package code (oneshot)       | —       | Mounts the shared volumes that sites are on into `edge`'s container, read-only, before `edge` starts; does nothing while there are none |
 | `guard`      | `/usr/local/bin/guard`         | `guard` | Reads `admin.macaroon`; bakes and renews the receive credential; reads the node's channels for the dashboard's liquidity view; no TCP listener |
 | `core`       | `/usr/local/bin/core`          | `core`  | Identities, invoices, zap receipts, NWC, Admin UI on 8081                        |
-| `edge`       | `/usr/local/bin/edge`          | `edge`  | Public HTTP on 8080: LNURL, NIP-05, relay, optional static sites                 |
-| `site-tool` (temporary) | `/usr/local/bin/edge site install\|remove` | `root` | Exists only while the Upload Site or Remove Site action runs; mounts `upload/` and `sites/` and nothing else |
+| `edge`       | `/usr/local/bin/edge`          | `edge`  | Public HTTP on 8080: LNURL, NIP-05, relay, optional static sites (uploaded, or on a shared volume mounted read-only) |
+| `site-tool` (temporary) | `/usr/local/bin/edge site install\|remove` | `root` | Exists only while the Configure Sites action installs or deletes an uploaded site; mounts `upload/` and `sites/` and nothing else |
 
 `attach` to `core` for application logs about invoices and NWC, to `guard` for credential problems, to `edge` for public traffic and the relay.
 
@@ -95,17 +96,30 @@ Two volumes. `main` is split into subpaths, each mounted only where needed; `sta
 | `guard/`         | guard rw `/guard`                            | `guard` | `state.json` (latch, caps, limits, 24 h ledger, payments in flight and how the others ended); `authorization.json` and `release.json` written by the package's actions and consumed by the guard |
 | `run/guard/`     | guard rw, core rw `/run/lightning-identity/guard` | `guard` | `guard.sock`                                              |
 | `run/core/`      | core rw, edge rw `/run/lightning-identity/core`   | `core`  | `edge-core.sock`                                          |
-| `sites/`         | edge ro `/sites`                             | root    | optional static sites, one folder per domain: `sites/<domain>/` is served at that domain's `/` while it holds an `index.html`; written by the Upload Site and Remove Site actions |
-| `upload/`        | no daemon; the Upload Site one-off ro `/upload` | root, 0700 | a site archive between upload and unpacking; emptied of anything older than two hours at start |
+| `sites/`         | edge ro `/sites`                             | root    | optional static sites, one folder per domain: `sites/<domain>/` is served at that domain's `/` while it holds an `index.html`; written by the Configure Sites action |
+| `upload/`        | no daemon; the Configure Sites one-off ro `/upload` | root, 0700 | a site archive between upload and unpacking; emptied of anything older than two hours at start |
 | LND `public`, subpath `admin` | guard ro `/lnd/admin` | —  | `admin.macaroon` (and a copy of `tls.cert`) as LND exports it for dependents; LND's `main` volume (wallet seed, `tls.key`, `wallet.db`) is not mounted anywhere |
 
+| a granted shared volume | edge ro `/mnt/volumes/<name>`, only while a served domain's site is on it | the operator | a domain's site as a folder on storage the operator owns; see Sites on shared volumes |
+
 `startos` volume: `store.json` only (see File Models).
+
+### Sites on shared volumes
+
+The package declares `sharedVolumes: true`, so StartOS offers it under **System → Shared Volumes** and on the service's own **Shared Volumes** tab. It asks for nothing by itself. A granted volume does nothing until **Configure Sites** names a folder on it as one domain's site; the choice is kept in `store.json` by the volume's id, so a rename needs nothing changed.
+
+- **Into `edge` and nowhere else, read-only.** `main` mounts each volume that a served domain's site is on at `/mnt/volumes/<name>`, the path other StartOS packages use, with `readonly: true` whatever access the grant gives. `core` and `guard` never see a shared volume. A volume no site uses is not mounted.
+- **Edge serves the folder and nothing outside it.** Every site, uploaded or shared, is opened as an `os.Root` and each file through it (`service/internal/site/serve.go`), so no request path and no link in the folder reaches another file: not the rest of the volume, not `/identities`, not the relay's store. A shared site's folder is itself reached through the volume's root, so a link on the volume cannot make another part of the container the site. A link that stays inside the folder is an ordinary file. What cannot be opened answers 404.
+- **The whole volume is readable by `edge`**, the process the internet reaches, though it serves only the folder. That is the cost of a mount, and why the action advises a volume that holds nothing private.
+- **A shared site takes the uploaded site's place** on its domain for as long as it is set, also while the volume is away: the domain then shows the default page, never the upload from before. The uploaded files are kept: choosing "Uploaded files" for the domain in Configure Sites serves them again (with or without a new archive), and "Default page" deletes them.
+- **The same rules as an uploaded site:** served only while the folder holds an `index.html` that is a file, checked on each request; no directory listings; GET and HEAD only; nothing hidden, except under a top-level `/.well-known/`. A change on the volume is visible on the next request.
+- **Restarts.** Setting or removing a shared site restarts the service, because mounts are made when `main` runs. While a site is on a shared volume, so does a grant given or taken, a rename, and a volume becoming available or unavailable. A volume that cannot be mounted does not stop the service: the **Sites on shared volumes** health check names it. With no site on a shared volume the package does not watch the grants, and none of this restarts anything.
 
 ## File Models
 
 | File         | Volume    | Format | Modeled             | Written by                                         |
 | ------------ | --------- | ------ | -------------------- | -------------------------------------------------- |
-| `store.json` | `startos` | JSON   | Yes, `FileHelper.json` | Set Admin Password (`adminPasswordHash`). `primaryUrl` is legacy: read, never written (see Domains) |
+| `store.json` | `startos` | JSON   | Yes, `FileHelper.json` | Set Admin Password (`adminPasswordHash`); Configure Sites (`sharedSites`). `primaryUrl` is legacy: read, never written (see Domains) |
 
 `main.ts` reads both with `.const()`, and the list of the Public interface's domains the same way: changing the password, or adding or removing a domain, restarts the service. The password itself is never stored; the scrypt hash reaches `core` as `ADMIN_PASSWORD_HASH`.
 
@@ -159,11 +173,11 @@ Every domain on the Public interface that StartOS serves over TLS is a domain of
 - **An identity lives on one domain.** It is chosen when the identity is created: with several domains the form starts on none and a choice is required, with one it is that one. It is shown as part of its address everywhere in the Admin UI, whose list is grouped by domain, then name. The same name on another domain is another identity: its own keys, balance, history and connections.
 - **Which domain a request is for** is read from its `Host` header, which the OS proxy passes on (`X-Forwarded-Host` is not consulted; the proxy strips client-supplied `X-Forwarded-*` headers). `/.well-known/lnurlp/{name}`, the callback, the verify endpoint and `/.well-known/nostr.json` answer only for the identities of that domain, and every URL in an answer names the identity's own domain. An invoice can be verified only as the address it was created for.
 - **One relay under every name.** `wss://<domain>/relay` is the same relay for each domain. An identity's NWC connection strings name its own domain, so they keep working whatever other domains come and go. `core` reaches all of those names over loopback.
-- **One site per domain,** in `sites/<domain>/`.
+- **One site per domain,** in `sites/<domain>/` or a folder on a shared volume.
 - **Disabling an identity** withdraws its address and stops new invoices; existing invoices remain verifiable on its domain.
 - **An invoice is verified as the address it was issued for,** which is the address in its verify URL, whatever became of the identity since: disabled, or moved to another domain. The address is recorded on the invoice. Startup assigns legacy invoices their identity's address before the identity can be moved.
 - **Moving an identity** to another served domain is an edit on its page. Its old address stops resolving for new payments, invoices already issued there still verify there, and apps already connected keep working while the old domain still points at this service.
-- **A domain that is removed from the interface** takes nothing with it. Its identities stay on it and are marked "domain not served" in the Admin UI (and under Needs attention) until the domain is added back or they are moved; no connection string is issued for them meanwhile, and nothing is sent to the relay of a domain that is no longer this service's. Its site folder stays until Remove Site is run for it.
+- **A domain that is removed from the interface** takes nothing with it. Its identities stay on it and are marked "domain not served" in the Admin UI (and under Needs attention) until the domain is added back or they are moved; no connection string is issued for them meanwhile, and nothing is sent to the relay of a domain that is no longer this service's. Its site folder, or its setting for a folder on a shared volume, stays until the domain is set to "Default page" in Configure Sites; the volume is not mounted for a domain that is not served.
 - **Upgrading from 0.1.0.** The URL its Set Primary Domain action stored stays in `store.json` and is read once more, for one purpose: at the first start, identities that have no domain are written down as being on it, and the site in `site/` is moved to `sites/<that domain>/`. This holds even if that domain is no longer on the interface; the identities are then on a domain that is not served, and the Admin UI says so. A task for the removed action is cleared at init. If the destination already has a site, the legacy folder stays unserved and `site.migrated` records the completed decision; removing the destination later cannot republish the legacy site.
 - **Domains are a matter of naming, not of privacy.** Every identity is paid by the same Lightning node from the same address, so anyone who looks can tell that two domains are one operator.
 
@@ -203,23 +217,22 @@ Named Authorize Sending, with the id `authorize-sending`, until 0.2.0:0.
 - **Cost:** a restart. Only while running.
 
 
-### Upload Site (`upload-site`)
+### Configure Sites (`configure-sites`)
 
-- **When:** to put a static website at the root of one of the public domains, or to replace or add to the one there.
-- **Input:** the domain (a select of the Public interface's domains; preselected only when there is one), one `.zip` archive (at most 50 MB; StartOS receives it into `upload/` on the `main` volume, which nothing serves), and **Keep existing files** (off by default).
-- **Changes:** the contents of `sites/<domain>/`. With Keep off the archive becomes the whole site: it is unpacked and checked in a hidden work folder first, then swapped in, so an archive that is refused leaves the current site untouched. With Keep on its files are added, replacing those with the same path and removing nothing.
+- **When:** to choose what one public domain shows at its root. Until 0.2.1:0 this was two actions, Upload Site (`upload-site`) and Remove Site (`remove-site`).
+- **Input:** the domain, and what it shows, each choice opening its own fields:
+  - **Default page**: no fields. The plain page that says Lightning addresses are served here.
+  - **Uploaded files**: one `.zip` archive (at most 50 MB; StartOS receives it into `upload/` on the `main` volume, which nothing serves) and **Keep existing files** (off by default). The archive may be left out when the domain already has uploaded files, which are then served as they are.
+  - **Shared volume**: the volume (a select of the granted volumes, by name; disabled while none is granted) and the folder on it as a path from the top of the volume, empty for the volume itself. A `.` or `..` segment is refused. Give the service access to the volume first, under Shared Volumes in StartOS; read-only is enough, and read-only is how it is mounted whatever the grant.
+- **What the form opens on:** the domain select says beside each domain what it shows now, such as `example.com (Shared volume: sites/example.com)`. The select is built when the form opens, so that is always current. With one domain the fields open on that domain's site; with several nothing is preselected, because the fields cannot follow the domain chosen above them. The domain select also lists a domain that has left the interface while it still has uploaded files or a shared-volume setting; such a domain can only be set to Default page.
+- **Changes:**
+  - Default page deletes `sites/<domain>/` and removes the domain's entry in `sharedSites` in `store.json`. Nothing on a shared volume is touched.
+  - Uploaded files changes the contents of `sites/<domain>/` and removes the domain's `sharedSites` entry if it had one. With Keep off the archive becomes the whole site: it is unpacked and checked in a hidden work folder first, then swapped in, so an archive that is refused leaves the current site untouched. With Keep on its files are added, replacing those with the same path and removing nothing.
+  - Shared volume writes the domain's `sharedSites` entry. Nothing on the volume, and nothing in `sites/`: uploaded files stay where they are, unserved.
 - **What the unpacker accepts** (`service/internal/site`, run once as `edge site install` in a throwaway container that mounts `upload/` and `sites/` and nothing else): a domain that is a DNS name, and a real folder (never a link) at `sites/<domain>`; an `index.html` at the top level, or inside a single folder wrapped around everything (what Finder and Explorer produce), which is then dropped from the paths. At most 2,000 files and 200 MB unpacked, measured as it is written and not taken from the archive's headers. An archive is refused whole if any name is absolute, climbs out with `..`, contains a control character or is not UTF-8, if a path is both a file and a folder, or if it is password-protected. A path listed twice is accepted and the later entry stands (Finder writes a file twice when a folder and the files in it were both selected). Left out without refusing: hidden files and folders (anything starting with a dot, so a zipped project folder does not publish its `.git` or `.env`; a top-level `.well-known` is the one exception), `__MACOSX`, `Thumbs.db` and `desktop.ini`, and links and special files. Files are installed `0644`, folders `0755`.
-- **Cost:** none to the running service; no restart. Edge checks for `sites/<domain>/index.html` on each request.
-- **Repeat safety:** with Keep off, destructive on rerun (the action warns); with Keep on, additive. The archive is deleted when the action ends, whether or not it succeeded.
-- **Output:** how many files were installed and their size, and anything that was left out.
-
-### Remove Site (`remove-site`)
-
-- **When:** to take one domain's static website down.
-- **Input:** the domain: a select of the Public interface's domains and of any domain that still has a site folder, so the site of a domain that has left the interface can be removed too.
-- **Changes:** deletes `sites/<domain>/`. That domain shows the plain default page again on the next request; the address, NIP-05 and relay endpoints are unaffected.
-- **Cost:** none to the running service; no restart.
-- **Repeat safety:** destructive (the action warns); a second run finds nothing to remove.
+- **Cost:** none to the running service, and no restart, while the domain stays on uploaded files or the default page: edge checks for `sites/<domain>/index.html` on each request. A change to or from a shared volume is a change of setting, which restarts the service; that is when the volume is mounted into `edge`.
+- **Repeat safety:** Default page is destructive for uploaded files (the action warns) and a second run finds nothing to remove. An upload with Keep off is destructive on rerun, with Keep on additive; the archive is deleted when the action ends, whether or not it succeeded. Shared volume is idempotent.
+- **Output:** what the domain shows now and what was done: files installed and anything left out, files deleted, a shared folder let go of. For a shared volume, whether the folder is being served is the **Sites on shared volumes** health check's to say: the folder may be filled later.
 
 ## Tasks
 
@@ -235,6 +248,9 @@ Named Authorize Sending, with the id `authorize-sending`, until 0.2.0:0.
 | core   | core   | Admin UI           | port 8081 listening                                       |
 | edge   | edge   | Public endpoints   | port 8080 listening                                       |
 | domains | —     | Public domains     | the Public interface's TLS domains: lists them, or shows a waiting state telling the operator to add one |
+| shared-sites | — | Sites on shared volumes | only while a served domain's site is on a shared volume: for each, `edge site probe` run in edge's container as `edge`, every 30 s |
+
+Sites on shared volumes says for each such domain that it is served and from where, or the one thing in the way: access to the volume was taken back, the volume is not available or could not be mounted, the folder is missing or is a file, it has no `index.html`, `edge` may not read it, or it is a link that leads elsewhere. The look is made with the calls that serve the site, so it finds what a request would. A failure here stops nothing else.
 
 Credentials says whether the guard has baked the receive credential and where sending stands: "Receive credential baked. Sending is off." (the default) or "Receive credential baked. Sending is on." There is no credential for sending to check: the guard makes every payment itself.
 
@@ -243,6 +259,8 @@ Credentials red with "Waiting for LND to unlock" and the others green means LND 
 ## Backups and Restore
 
 `main` and `startos`, excluding `credentials/**`, `run/**`, `upload/**` and `*.tmp`. `core/master.key` is included deliberately: a restore brings every identity, zap key and NWC pairing back working. Nothing in the backup is tied to a particular LND node; after restoring beside a different LND, run Rebake Credentials (or wait an hour). **A restore brings the sending authorization back with it:** `guard/state.json` holds whether sending is on and the two caps, so if sending was on when the backup was made it is on again, under the same caps, as soon as the guard has baked its credentials — on the same node or beside another. Disable it on the Admin UI dashboard, or run Configure Sending with other caps, if that is not wanted. Uninstalling does not revoke LND credentials. Any remaining receive credential expires within 24 hours; its root key stays in LND's macaroon store until removed with `lncli deletemacaroonid` or by LND's Revoke Macaroons action.
+
+**A site on a shared volume is not in this backup.** The setting is (`store.json`); the files are the volume's, which StartOS backs up as an item of its own. A restored volume is a new volume with a new id and no grants, so after a restore the health check reports that the service no longer has access: grant the restored volume and choose it again in Configure Sites.
 
 ## Limitations and Differences
 
@@ -256,8 +274,8 @@ Credentials red with "Waiting for LND to unlock" and the others green means LND 
 8. **Every Nostr event is logged** at info level: events received on the NWC subscription (kind, id, pubkey, `p`, relay), every NWC request with its method and outcome, every event this service publishes (kind, id, which relays accepted or failed), every zap request at the edge, and every event the relay accepts or rejects with the reason and the client IP; `edge` also writes one access-log line per HTTP request (client IP, method, path, status, duration, user agent). The client IP is the rightmost `X-Forwarded-For` the OS proxy sets. Events reaching `core` over Nostr carry no IP (the relay is the only process that sees the socket); the event id is shared between `edge`'s accept line and `core`'s received line, which is how to join them. Read `core`'s log for NWC and zaps, `edge`'s for the relay and HTTP.
 9. **Liquidity on the dashboard is a reading, not a control.** The guard reads LND's channel list with the admin macaroon (core's credentials cannot) at most every 30 seconds and reports totals over its socket: what the node can send and receive across online channels (each side's balance less the reserve it must keep; routing fees and per-payment limits are not counted) and a row per channel. The page shows the two totals and the rows without that explanation. The dashboard warns when there is no room to receive, when channels are offline, and when the identities' balances add up to more than the node can send. None of it is exposed to wallets: NWC `get_balance` remains the identity's ledger balance. Amounts in the Admin UI are written as wallets write them: thousands separators and "sats" (`1,290,000 sats`, `1 sat`).
 10. **Nostr Wallet Connect: what is implemented.** The five methods of NIP-47 (`pay_invoice`, `make_invoice`, `lookup_invoice`, `get_balance`, `get_info`) and three of the optional NWC specifications: **02** notifications (`payment_received`, `payment_sent`; kind 23197 under NIP-44 and kind 23196 under NIP-04), **05** `list_transactions`, and **06** metadata conventions (serialized metadata over 4,096 bytes is dropped). The info event and `get_info` list them as `extensions: 02 05 06`; NIP-44 is preferred, NIP-04 accepted, and anything else is answered with `UNSUPPORTED_ENCRYPTION`. Not implemented, and not advertised: hold invoices (03), keysend (04), connection deep links (07, 08), `lookup_payment` (09), BOLT12 (12), `get_budget` (13) and BIP-321 (321). `get_info` gives a connected app the node's alias and public key, as the method is defined. A connection's secret is shown once and never stored, as NIP-47 asks, so a lost connection string means a new connection. A request is run once, and only if its own timestamp is within five minutes of this service's clock: its id is written to the database before it runs, so a relay that delivers a request again, at once or after `core` has restarted, gets nothing, and neither does one that delivers a request late. A wallet whose clock is more than five minutes off is not answered; `core`'s log says why.
-11. **The static site is static files and nothing else.** No server-side code, no per-path headers, no redirects. A domain's site is served only while `sites/<domain>/` holds an `index.html`; folders without one of their own are not listed; requests other than GET and HEAD are refused; and no path with a hidden segment is ever served (`/.env`, `/.git/…`, the installer's work folders), except under a top-level `/.well-known/`. The Upload Site action accepts `.zip` only. Files put into `sites/<domain>/` by hand over SSH are served under the same rules.
-12. **The Upload Site action needs a StartOS release with action file uploads**; the manifest's OS floor enforces it.
+11. **The static site is static files and nothing else.** No server-side code, no per-path headers, no redirects. A domain's site is served only while `sites/<domain>/` holds an `index.html`; folders without one of their own are not listed; requests other than GET and HEAD are refused; and no path with a hidden segment is ever served (`/.env`, `/.git/…`, the installer's work folders), except under a top-level `/.well-known/`. An upload is one `.zip` archive and nothing else. Files put into `sites/<domain>/` by hand over SSH, and a folder on a shared volume, are served under the same rules, and no link in either leads out of the folder.
+12. **Uploading a site needs a StartOS release with action file uploads, and shared volumes need StartOS 0.4.3**; the manifest's OS floor enforces both.
 13. **The Admin UI runs no script.** Its content security policy allows none, so every page is plain HTML and forms: a destructive button opens an inline confirmation instead of a dialog, and a result (including a new NWC connection string) is put away by a link that reloads the page. Whole-number fields accept only digits and check the displayed range before converting units. A blank field means "none" only where the form offers it; lowering caps requires both amounts. The routing fee percentage accepts decimals. An identity's minimum and maximum payment accepted must lie between 1 sat and 10,000,000 sats. Each ledger adjustment and the identity's net adjustments are limited to 21 million BTC in either direction. Existing out-of-range totals that fit in `int64` can be corrected in steps. Sign-in has a per-client quota of ten attempts a minute, not a shared quota. At most two password hashes run at once; sign-in is briefly unavailable while both are busy. The password is 32 random characters. A session lasts 12 hours; its cookie is `HttpOnly` and `SameSite=Strict`, and `Secure` when the sign-in arrived over TLS (`X-Forwarded-Proto: https`), so that the browser never sends it in the clear afterwards. The dashboard carries what an operator acts on — identities, liquidity, sending caps, Lightning settings — and names any fault; the node, the guard and the credentials it bakes are on the **System** page.
 14. **Payments are learned from LND's invoice stream, with a direct check behind it.** A settlement normally arrives on the stream within milliseconds. Because a stream can stall without ending, core also looks up its open invoices in LND every two minutes, restarts the stream if that finds a payment it should already have delivered, and asks LND about a single invoice when a wallet looks it up (NWC `lookup_invoice`, LUD-21 `verify`), limited to about one lookup every three seconds per invoice. Whichever path sees a payment first, it is settled, receipted and notified once.
 15. **A payment in flight is reserved until LND says how it ended.** There is no timer after which the guard assumes a payment was spent or was not, so a payment a recipient holds counts against the 24-hour cap for as long as it is held, and the identity's balance holds its amount as pending for as long. A record LND leaves in flight for good (possible after a restart of LND at the wrong moment) would hold both for good; the Release Payment action is for that, and the System page lists the payments it could apply to. A pending payment the guard cannot answer for stays pending until the same action settles it: one from before the update to 0.2.0:0 that the earlier guard had already forgotten (it forgot after 24 hours) or that LND shows no record of from its own time, one older than the guard's own record (about a month); and one the guard lost sight of that LND has no record of, which also stays counted against the 24-hour cap for a day. A payment LND turns down before it begins (one to the node itself, for example) is reported as refused about a minute later, not at once: the guard does not take an error for a refusal until LND's record has twice shown nothing of the payment.
@@ -284,11 +302,12 @@ volumes:
     guard/: guard rw
     run/guard/: guard rw, core rw # guard.sock
     run/core/: core rw, edge rw # edge-core.sock
-    sites/<domain>/: edge ro (sites/), optional static site per domain # written by upload-site / remove-site
+    sites/<domain>/: edge ro (sites/), optional static site per domain # written by configure-sites
     upload/: no daemon # a site archive between upload and unpacking
   startos: not mounted # store.json
+shared_volumes: true # a granted volume is mounted only while a served domain's site is on it: edge ro /mnt/volumes/<name>
 file_models:
-  - store.json # adminPasswordHash; primaryUrl (legacy, read only)
+  - store.json # adminPasswordHash; sharedSites (domain, volume id, folder); primaryUrl (legacy, read only)
 dependencies:
   - lnd # required, running, healthChecks [lnd]; mount volume `public` subpath `admin` ro into guard only
 interfaces:
@@ -300,10 +319,11 @@ startos_managed_env_vars:
   - DOMAINS # every TLS domain address of the Public interface, as URLs; omitted while there is none
   - LEGACY_DOMAIN # core and prepare: the host of the stored legacy primaryUrl; where identities and a site from before per-identity domains belong; omitted when there is none
   - ADMIN_PASSWORD_HASH # from store.json; omitted until set
-actions: [set-admin-password, rebake-credentials, configure-sending, release-payment, upload-site, remove-site]
+  - SHARED_SITES # edge only: JSON, domain to { volume: mount path, path: folder }; omitted while no served domain's site is on a shared volume
+actions: [set-admin-password, rebake-credentials, configure-sending, release-payment, configure-sites]
 tasks:
   - { action: set-admin-password, severity: critical }
-health_checks: [guard "Credentials", core "Admin UI", edge "Public endpoints", domains "Public domains"]
+health_checks: [guard "Credentials", core "Admin UI", edge "Public endpoints", domains "Public domains", shared-sites "Sites on shared volumes" (only while one is set)]
 credentials:
   receive: { methods: [GetInfo, AddInvoice, LookupInvoice, SubscribeInvoices, DecodePayReq, invoicesrpc.Invoices/CancelInvoice], caveats: [time-before 24h], renew: 1h, lnd_root_key_id: 5507420089548628854, root_key_deleted: on every guard start }
   spend: none # core holds no credential that can pay; the root key earlier versions used for one (5507420089566129764) is deleted on every guard start

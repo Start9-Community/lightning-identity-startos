@@ -26,7 +26,7 @@ if [ -n "${LEGACY_DOMAIN:-}" ] && { [ -e "$root/site" ] || [ -L "$root/site" ]; 
   /usr/local/bin/edge site migrate -from "$root/site" -sites "$root/sites" -domain "$LEGACY_DOMAIN" \
     || echo "prepare-volume: the old site folder was not moved; it is still at site/ on the volume" >&2
 fi
-# Where the Upload Site action receives an archive. No daemon mounts it. An
+# Where the Configure Sites action receives an archive. No daemon mounts it. An
 # archive is deleted once it has been unpacked; what is left after two hours
 # was abandoned (a prepared upload lives 30 minutes, a transfer an hour).
 mkdir -p "$root/upload"; chown 0:0 "$root/upload"; chmod 0700 "$root/upload"

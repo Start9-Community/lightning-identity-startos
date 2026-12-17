@@ -45,6 +45,18 @@ bare clone with no workspace, the full guide is at <https://docs.start9.com/pack
   under `sites/` itself. A site is one domain's (`sites/<domain>/`); the domain is checked
   to be a DNS name in Go (`site.DomainDir`) before it is a path segment, whatever the
   package code already checked.
+- A shared volume holds files this service did not write. It is mounted into `edge` only,
+  always `readonly: true`, and only while a served domain's site is on it
+  (`startos/sharedSites.ts`); never into `core` or `guard`, and never read by package code.
+  Edge serves every site, uploaded or shared, through an `os.Root`
+  (`internal/site/serve.go`): do not go back to `http.Dir` or join a request path onto a
+  folder, and reach a shared site's folder through the volume's root, not by joining
+  strings. A shared site never falls back to the uploaded folder. The tests in
+  `internal/site/serve_test.go` and `TestSiteOnASharedVolume` fail when one of these is
+  undone; keep it that way.
+- A problem with a shared volume (revoked, offline, a refused mount, a bad folder) is a
+  health-check message, never a failed start: `mountSharedSites` catches what
+  `tryMountSharedVolume` throws.
 - An identity is on exactly one domain, and its address (`name@domain`) is its key
   everywhere: the store's name index, edge's lookups and limiter, both edge→core request
   types, log lines. Never look an identity up by name alone, and never build a URL or an

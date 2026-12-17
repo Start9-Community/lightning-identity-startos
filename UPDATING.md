@@ -60,6 +60,9 @@ There is no upstream: `service/` in this repository is the application and
   (`docs/design.md` § 16.1). `startos.internal` and any private domain the
   operator adds to the Public interface must never show under Public
   domains, in the health check or in the Admin UI.
+- The Go toolchain in the `Dockerfile` (`golang:1.24-alpine`). Sites are
+  served through `os.Root`, which needs Go 1.24 or later and is what keeps a
+  link on a shared volume from leading out of a site's folder.
 - Go modules in `service/go.mod`. `go-nostr` and `khatru` are built from
   the copies in `service/third_party/` (its README says how to check and
   update them); both are in maintenance mode, and their successor,
