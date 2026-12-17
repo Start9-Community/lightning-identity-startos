@@ -71,13 +71,13 @@ export async function runSiteTool<Report>(
 ): Promise<Report> {
   const mounts = sdk.Mounts.of()
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: uploadSubpath,
       mountpoint: '/upload',
       readonly: true,
     })
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: sitesSubpath,
       mountpoint: '/sites',
       readonly: false,

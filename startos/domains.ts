@@ -29,12 +29,10 @@ export const isDomainName = (s: string) =>
  * and neither can a private domain, which is a name for the LAN or a VPN.
  *
  * StartOS calls both sorts "domain", so the sort is checked here and not
- * left to the filter. From StartOS 0.4.3 the OS also lists `startos.internal`
- * on every interface, as a private domain: it is the name other services on
- * the server reach this one by, over the bridge. The SDK this package is
- * built with does not yet count it as a bridge address, so `nonLocal` lets
- * it through. It is nobody's public domain. Re-check this when the SDK
- * moves to 5.0, whose `nonLocal` drops that name itself (UPDATING.md).
+ * left to the filter. StartOS also lists `startos.internal` on every
+ * interface, as a private domain: it is the name other services on the
+ * server reach this one by, over the bridge. `nonLocal` leaves that name
+ * out (since SDK 5.0), and the check here would keep it out as well.
  *
  * `.const()` on this restarts the service when a domain is added or
  * removed, which is how core learns of it.

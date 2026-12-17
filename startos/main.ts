@@ -36,8 +36,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
     .read((s) => s.adminPasswordHash)
     .const(effects)
 
-  // LND's REST port over the bridge (10.0.3.1:<port>). Null until LND has
-  // unlocked and bound it; the env var is then omitted and the processes wait.
+  // LND's REST port over the bridge (startos.internal:<port>, the name
+  // StartOS gives the bridge). Null until LND has unlocked and bound it; the
+  // env var is then omitted and the processes wait.
   const lndRest = await sdk.host
     .getBridgeAddress(effects, {
       packageId: 'lnd',
@@ -46,7 +47,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
     })
     .const()
   // LND's gRPC, TLS passthrough, for the guard only: it makes payments
-  // over it.
+  // over it. LND answers with its own certificate here, which names
+  // startos.internal.
   const lndGrpc = await sdk.host
     .getBridgeAddress(effects, {
       packageId: 'lnd',
@@ -68,7 +70,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
   // ---- mounts ----
   const vol = (subpath: string, mountpoint: string, readonly: boolean) =>
-    ({ volumeId: 'main', subpath, mountpoint, readonly }) as const
+    ({ volume: sdk.volumes.main, subpath, mountpoint, readonly }) as const
 
   const edgeSub = sdk.SubContainer.of(
     effects,
@@ -119,7 +121,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
     effects,
     { imageId },
     sdk.Mounts.of().mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: null,
       mountpoint: '/data',
       readonly: false,

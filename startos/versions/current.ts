@@ -1,9 +1,11 @@
 import { VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.2.0:0',
+  version: '0.2.0:1',
   releaseNotes: {
-    en_US: `Payments are now made by the guard itself, which closes a security issue reported privately by dritzps. Updating is recommended if sending is authorized. Your caps and settings carry over.
+    en_US: `Maintenance release with no user-visible changes since 0.2.0:0. The notes of 0.2.0:0 follow, for anyone updating from an earlier version.
+
+Payments are now made by the guard itself, which closes a security issue reported privately by dritzps. Updating is recommended if sending is authorized. Your caps and settings carry over.
 
 **Before and after updating**
 
@@ -33,7 +35,9 @@ export const current = VersionInfo.of({
 - With about 40 channels or more, the dashboard said the guard was not answering.
 - On StartOS 0.4.3, startos.internal was listed as a public domain.
 - An identity whose adjustments include very large credits and debits could be shown a wrong balance.`,
-    es_ES: `Los pagos los realiza ahora el propio guardián, lo que cierra un problema de seguridad comunicado en privado por dritzps. Se recomienda actualizar si los envíos están autorizados. Sus límites y ajustes se conservan.
+    es_ES: `Versión de mantenimiento sin cambios visibles para el usuario desde 0.2.0:0. A continuación figuran las notas de 0.2.0:0, para quien actualice desde una versión anterior.
+
+Los pagos los realiza ahora el propio guardián, lo que cierra un problema de seguridad comunicado en privado por dritzps. Se recomienda actualizar si los envíos están autorizados. Sus límites y ajustes se conservan.
 
 **Antes y después de actualizar**
 
@@ -63,7 +67,9 @@ export const current = VersionInfo.of({
 - Con unos 40 canales o más, el panel indicaba que el guardián no respondía.
 - En StartOS 0.4.3, startos.internal aparecía como dominio público.
 - Una identidad cuyos ajustes incluyen créditos y débitos muy grandes podía mostrar un saldo incorrecto.`,
-    de_DE: `Zahlungen führt jetzt der Guard selbst aus. Das schließt ein von dritzps vertraulich gemeldetes Sicherheitsproblem. Ein Update wird empfohlen, wenn das Senden autorisiert ist. Ihre Limits und Einstellungen bleiben erhalten.
+    de_DE: `Wartungsversion ohne für Nutzer sichtbare Änderungen seit 0.2.0:0. Es folgen die Hinweise zu 0.2.0:0 für alle, die von einer früheren Version aktualisieren.
+
+Zahlungen führt jetzt der Guard selbst aus. Das schließt ein von dritzps vertraulich gemeldetes Sicherheitsproblem. Ein Update wird empfohlen, wenn das Senden autorisiert ist. Ihre Limits und Einstellungen bleiben erhalten.
 
 **Vor und nach dem Update**
 
@@ -93,7 +99,9 @@ export const current = VersionInfo.of({
 - Bei etwa 40 oder mehr Kanälen meldete das Dashboard, der Guard antworte nicht.
 - Unter StartOS 0.4.3 wurde startos.internal als öffentliche Domain aufgeführt.
 - Bei einer Identität mit sehr großen Gutschriften und Belastungen unter ihren Anpassungen konnte ein falsches Guthaben angezeigt werden.`,
-    pl_PL: `Płatności wykonuje teraz sam strażnik, co usuwa problem z bezpieczeństwem zgłoszony poufnie przez dritzps. Aktualizacja jest zalecana, jeśli wysyłanie jest autoryzowane. Limity i ustawienia zostają zachowane.
+    pl_PL: `Wydanie konserwacyjne bez zmian widocznych dla użytkownika od wersji 0.2.0:0. Poniżej znajdują się informacje o wersji 0.2.0:0 dla osób aktualizujących z wcześniejszej wersji.
+
+Płatności wykonuje teraz sam strażnik, co usuwa problem z bezpieczeństwem zgłoszony poufnie przez dritzps. Aktualizacja jest zalecana, jeśli wysyłanie jest autoryzowane. Limity i ustawienia zostają zachowane.
 
 **Przed aktualizacją i po niej**
 
@@ -123,7 +131,9 @@ export const current = VersionInfo.of({
 - Przy około 40 lub więcej kanałach pulpit pokazywał, że strażnik nie odpowiada.
 - W StartOS 0.4.3 startos.internal było wymieniane jako domena publiczna.
 - Tożsamość, której korekty obejmują bardzo duże uznania i obciążenia, mogła mieć pokazane błędne saldo.`,
-    fr_FR: `Les paiements sont désormais effectués par le gardien lui-même, ce qui corrige un problème de sécurité signalé en privé par dritzps. La mise à jour est recommandée si les envois sont autorisés. Vos plafonds et réglages sont conservés.
+    fr_FR: `Version de maintenance sans changement visible pour l'utilisateur depuis 0.2.0:0. Les notes de la version 0.2.0:0 suivent, pour qui met à jour depuis une version antérieure.
+
+Les paiements sont désormais effectués par le gardien lui-même, ce qui corrige un problème de sécurité signalé en privé par dritzps. La mise à jour est recommandée si les envois sont autorisés. Vos plafonds et réglages sont conservés.
 
 **Avant et après la mise à jour**
 

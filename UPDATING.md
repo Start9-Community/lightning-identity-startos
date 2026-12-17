@@ -45,17 +45,21 @@ There is no upstream: `service/` in this repository is the application and
 - `@start9labs/start-sdk` and `lnd-startos` in `package.json`. The LND host
   id and REST port are imported from `lnd-startos/startos/interfaces`; a
   change there is a change here.
-- **When the SDK moves to 5.0, re-check `startos/domains.ts`.** StartOS
-  0.4.3 lists `startos.internal` on every interface as a private domain on
-  the bridge. SDK 4.1.0 does not count it as a bridge address, so the
-  package keeps it out by taking only what StartOS marks as a public domain
-  (`docs/design.md` § 16.1). SDK 5.0's `nonLocal` drops it by itself. After
-  the move, install on StartOS 0.4.3 or later and confirm that the Public
-  domains health check and the Admin UI list the operator's public domains
-  and nothing else, with and without a private domain added to the Public
-  interface; keep the public-domain check unless that test says otherwise.
-  SDK 5.0 also changes `buildManifest` and `Mounts.mountVolume`; read its
-  changelog first.
+- After an SDK bump, run `npm install` again until `package-lock.json`
+  stops changing, and check that no older copy of the SDK is left in it.
+  `lnd-startos` follows a branch, so the lockfile's commit for it (and for
+  the packages it depends on in turn) has to move to one written for the
+  same SDK, or `tsc` fails inside `node_modules`.
+- LND is reached at `startos.internal:<port>`, which is what
+  `sdk.host.getBridgeAddress` returns since SDK 5.0. REST is answered by the
+  OS proxy and gRPC by LND's own certificate; both are checked against the
+  StartOS root CA, so both certificates have to name `startos.internal`.
+  After a change to the SDK or to the LND floor, confirm on a node that the
+  Credentials health check passes, an invoice is made, and a payment is sent.
+- `startos/domains.ts` takes only what StartOS marks as a public domain
+  (`docs/design.md` § 16.1). `startos.internal` and any private domain the
+  operator adds to the Public interface must never show under Public
+  domains, in the health check or in the Admin UI.
 - Go modules in `service/go.mod`. `go-nostr` and `khatru` are built from
   the copies in `service/third_party/` (its README says how to check and
   update them); both are in maintenance mode, and their successor,
