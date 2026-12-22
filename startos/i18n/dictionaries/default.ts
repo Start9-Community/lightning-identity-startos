@@ -67,7 +67,7 @@ const dict = {
   '${domain} shows the default page.': 67,
   'Choose a .zip archive: no site has been uploaded for ${domain} yet.': 68,
   'Add a public domain to the Public interface first.': 69,
-  'The domain to configure, with what it shows now. Each domain of the Public interface has its own site. A domain that has left the interface is listed while it still has one, so that it can be set to "Default page".': 70,
+  'Choose a domain by its selected site source. The Sites on shared volumes health check reports whether a shared site is serving. A domain removed from the Public interface is listed while it still has a site, so it can be set to "Default page".': 70,
   '${domain} is not a domain of the Public interface.': 71,
   'Public domains': 72,
   'Add a public domain to the Public interface. Until then no Lightning Address, NIP-05 name or wallet connection can resolve.': 73,
@@ -104,11 +104,12 @@ const dict = {
   '${domain}: "${path}" on the shared volume ${name} is a file, not a folder.': 105,
   '${domain}: ${folder} has no index.html, so the default page is shown. Put the site there, with index.html at the top.': 106,
   '${domain}: Lightning Identity is not allowed to read ${folder} or its index.html. Make the folder and its files readable by everyone.': 107,
-  '${domain}: ${folder} or its index.html is a link that leads somewhere else. Use a real folder and a real file.': 108,
+  '${domain}: could not open ${folder} or its index.html. Use a folder on the selected volume and a regular index.html, not a symbolic link.': 108,
   '${domain}: the shared volume ${name} could not be mounted. The service log says why.': 109,
   'Choose a shared volume Lightning Identity has access to. Give it access under Shared Volumes in StartOS.': 110,
   'The files uploaded for this domain are kept and no longer served.': 111,
   'a volume no longer shared': 112,
+  'Before downgrading, choose Default page or Uploaded files for every shared-volume site in Configure Sites.': 113,
 } as const
 
 /**

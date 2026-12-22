@@ -38,23 +38,21 @@ const labels = () => ({
   shared: i18n('Shared volume'),
 })
 
-/** What one domain shows now, and how the domain select says it. */
-type Showing = {
+type SiteSelection = {
   domain: string
   source: 'default' | 'upload' | 'shared'
   text: string
   site?: SharedSite
 }
 
-/** What each of these domains shows now. */
-async function showing(
+async function siteSelections(
   domains: string[],
   shared: SharedSite[],
   grants: T.GrantedSharedVolume[],
-): Promise<Showing[]> {
+): Promise<SiteSelection[]> {
   const label = labels()
   return Promise.all(
-    domains.map(async (domain): Promise<Showing> => {
+    domains.map(async (domain): Promise<SiteSelection> => {
       const site = shared.find((s) => s.domain === domain)
       if (site) {
         const name =
@@ -98,9 +96,7 @@ const megabytes = (bytes: number) =>
  * uploaded site restarts nothing. A change to or from a shared volume is a
  * change of setting, which restarts the service: that is when `main` mounts.
  *
- * A form's fields cannot follow the domain chosen in it, so what each
- * domain shows now is said in the domain select itself, beside its name.
- * The select is built when the form opens, so that is always current.
+ * The domain select shows source selection, not shared-volume availability.
  */
 export const configureSites = sdk.Action.withInput(
   'configure-sites',
@@ -122,14 +118,17 @@ export const configureSites = sdk.Action.withInput(
       const shared = await readSharedSites()
       const grants =
         shared.length > 0 ? await sdk.getSharedVolumes(effects).once() : []
-      const now = await showing(domains, shared, grants)
+      const selections = await siteSelections(domains, shared, grants)
       return {
         name: i18n('Domain'),
         description: i18n(
-          'The domain to configure, with what it shows now. Each domain of the Public interface has its own site. A domain that has left the interface is listed while it still has one, so that it can be set to "Default page".',
+          'Choose a domain by its selected site source. The Sites on shared volumes health check reports whether a shared site is serving. A domain removed from the Public interface is listed while it still has a site, so it can be set to "Default page".',
         ),
         values: Object.fromEntries(
-          now.map((n) => [n.domain, `${n.domain} (${n.text})`]),
+          selections.map(({ domain, text }) => [
+            domain,
+            `${domain} (${text})`,
+          ]),
         ),
         // Nothing is preselected unless there is nothing to choose.
         default: domains.length === 1 ? domains[0] : null,
@@ -161,9 +160,8 @@ export const configureSites = sdk.Action.withInput(
         ]),
       ])
       const label = labels()
-      // With one domain the form opens on what that domain has.
-      const now = await showing(domains, shared, grants)
-      const only = now.length === 1 ? now[0] : null
+      const selections = await siteSelections(domains, shared, grants)
+      const only = selections.length === 1 ? selections[0] : null
 
       return {
         name: i18n('Site'),
@@ -246,17 +244,14 @@ export const configureSites = sdk.Action.withInput(
     const { domain, site } = input
     // Checked again here: the selects were built when the form opened.
     const { domains, served } = await siteDomains(effects)
-    if (!domains.includes(domain))
-      throw new Error(
-        i18n('${domain} is not a domain of the Public interface.', { domain }),
-      )
-    const shared = await readSharedSites()
-    const was = shared.find((s) => s.domain === domain)
-    const others = shared.filter((s) => s.domain !== domain)
     const notServed = () =>
       new Error(
         i18n('${domain} is not a domain of the Public interface.', { domain }),
       )
+    if (!domains.includes(domain)) throw notServed()
+    const shared = await readSharedSites()
+    const was = shared.find((s) => s.domain === domain)
+    const others = shared.filter((s) => s.domain !== domain)
     const letGo = i18n(
       'The folder on the shared volume is no longer served for this domain, and nothing on the volume was changed; the service restarts to apply that.',
     )

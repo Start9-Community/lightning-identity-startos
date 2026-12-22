@@ -1,4 +1,4 @@
-import { mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { lstat, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { T } from '@start9labs/start-sdk'
 import { isDomainName, publicDomains } from './domains'
@@ -138,7 +138,7 @@ export async function siteDomains(
 /** Whether a domain has an uploaded site: an index.html in its folder. */
 export async function hasUploadedSite(domain: string): Promise<boolean> {
   if (!isDomainName(domain)) return false
-  const st = await stat(join(sitesDir(), domain, 'index.html')).catch(
+  const st = await lstat(join(sitesDir(), domain, 'index.html')).catch(
     () => null,
   )
   return !!st && st.isFile()

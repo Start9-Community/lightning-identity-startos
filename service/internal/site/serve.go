@@ -9,16 +9,10 @@ import (
 	"path"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/identity"
 )
-
-// Serving. A site folder is opened as an os.Root, and every file edge serves
-// is opened through it, so no name in a request and no link in the folder
-// leads to a file outside the folder: the kernel is asked for each step of a
-// path with the folder as its ceiling. That matters most for a site on a
-// shared volume, whose files are written by whoever can reach the volume
-// (another service, a network share), and it holds for an uploaded site as
-// well, whose folder can also be filled by hand.
 
 // Shared is one domain's site on a shared volume: a folder of a volume that
 // StartOS mounts into edge's container, read-only.
@@ -56,14 +50,13 @@ func ParseShared(raw string) (map[string]Shared, error) {
 	return m, nil
 }
 
-// CleanFolder reports whether p names a folder inside a volume the way the
-// package stores it: relative, slash-separated, no empty, "." or ".."
-// segment; "" is the volume itself.
+// CleanFolder accepts a relative, slash-separated folder with no empty,
+// "." or ".." segments. An empty path selects the volume itself.
 func CleanFolder(p string) bool {
 	if p == "" {
 		return true
 	}
-	if strings.ContainsRune(p, 0) || len(p) > maxNameLen {
+	if strings.ContainsRune(p, 0) {
 		return false
 	}
 	for _, seg := range strings.Split(p, "/") {
@@ -74,9 +67,8 @@ func CleanFolder(p string) bool {
 	return true
 }
 
-// Open opens the site in dir for serving. It is a site only if it holds an
-// index.html that is a file; otherwise the answer is fs.ErrNotExist. Close
-// what it returns.
+// Open returns a site root only while it has a readable, regular index.html.
+// The caller closes the root and serves its contents through Serve.
 func Open(dir string) (*os.Root, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -85,92 +77,122 @@ func Open(dir string) (*os.Root, error) {
 	return withIndex(root)
 }
 
-// Open opens the shared site for serving, as Open does a folder. The folder
-// is reached through the volume, so a link on the volume cannot make another
-// part of the container the site.
+// Open returns a servable site root confined to the granted volume.
 func (s Shared) Open() (*os.Root, error) {
-	vol, err := os.OpenRoot(s.Volume)
-	if err != nil {
-		return nil, err
-	}
-	defer vol.Close()
-	if s.Path == "" {
-		root, err := vol.OpenRoot(".")
-		if err != nil {
-			return nil, err
-		}
-		return withIndex(root)
-	}
-	if !CleanFolder(s.Path) {
-		return nil, fs.ErrInvalid
-	}
-	root, err := vol.OpenRoot(s.Path)
+	root, _, err := s.openFolder()
 	if err != nil {
 		return nil, err
 	}
 	return withIndex(root)
 }
 
-func withIndex(root *os.Root) (*os.Root, error) {
-	st, err := root.Stat(indexFile)
-	if err == nil && !st.Mode().IsRegular() {
-		err = fs.ErrNotExist
-	}
-	if err != nil {
-		root.Close()
-		return nil, err
-	}
-	return root, nil
-}
-
-// What Probe finds.
-const (
-	ProbeServing    = "serving"    // an index.html that can be read
-	ProbeNoVolume   = "no-volume"  // the volume is not mounted
-	ProbeNoFolder   = "no-folder"  // the volume has no such folder
-	ProbeNotFolder  = "not-folder" // what is at the path is not a folder
-	ProbeNoIndex    = "no-index"   // the folder has no index.html
-	ProbeUnreadable = "unreadable" // the folder or its index.html may not be read
-	ProbeRefused    = "refused"    // a link that leads out of the volume or the folder, or anything else
-)
-
-// Probe says, for the operator, whether the shared site would be served and
-// if not, why not. It looks with the same calls that serve it, as the user
-// it runs as, so run it as edge.
-func (s Shared) Probe() string {
+func (s Shared) openFolder() (*os.Root, string, error) {
 	vol, err := os.OpenRoot(s.Volume)
 	if err != nil {
-		return ProbeNoVolume
+		return nil, probeErr(err, ProbeNoVolume), err
 	}
 	defer vol.Close()
 	name := s.Path
 	if name == "" {
 		name = "."
 	} else if !CleanFolder(name) {
-		return ProbeRefused
-	}
-	if st, err := vol.Stat(name); err != nil {
-		return probeErr(err, ProbeNoFolder)
-	} else if !st.IsDir() {
-		return ProbeNotFolder
+		return nil, ProbeRefused, fs.ErrInvalid
 	}
 	root, err := vol.OpenRoot(name)
-	if err != nil {
-		return probeErr(err, ProbeNoFolder)
+	if errors.Is(err, unix.ENOTDIR) {
+		return nil, ProbeNotFolder, err
 	}
-	defer root.Close()
-	st, err := root.Stat(indexFile)
 	if err != nil {
-		return probeErr(err, ProbeNoIndex)
+		return nil, probeErr(err, ProbeNoFolder), err
+	}
+	return root, "", nil
+}
+
+func withIndex(root *os.Root) (*os.Root, error) {
+	if err := checkIndex(root); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func checkIndex(root *os.Root) error {
+	f, _, err := openIndex(root, ".")
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func openIndex(root *os.Root, dir string) (*os.File, fs.FileInfo, error) {
+	f, st, err := openPublished(root, path.Join(dir, indexFile))
+	if err != nil {
+		return nil, nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return ProbeNoIndex
+		f.Close()
+		return nil, nil, fs.ErrNotExist
 	}
-	f, err := root.Open(indexFile)
+	return f, st, nil
+}
+
+// Published paths never follow symbolic links or wait to open a FIFO.
+func openPublished(root *os.Root, name string) (*os.File, fs.FileInfo, error) {
+	if !fs.ValidPath(name) || (name != "." && !Served(name)) {
+		return nil, nil, fs.ErrNotExist
+	}
+	f, err := root.Open(".")
 	if err != nil {
+		return nil, nil, err
+	}
+	if name != "." {
+		parts := strings.Split(name, "/")
+		for i, part := range parts {
+			flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+			if i != len(parts)-1 {
+				flags |= unix.O_DIRECTORY
+			}
+			fd, err := unix.Openat(int(f.Fd()), part, flags, 0)
+			f.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+			f = os.NewFile(uintptr(fd), part)
+		}
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !st.IsDir() && !st.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fs.ErrNotExist
+	}
+	return f, st, nil
+}
+
+// Stable results of a shared-site probe.
+const (
+	ProbeServing    = "serving"
+	ProbeNoVolume   = "no-volume"
+	ProbeNoFolder   = "no-folder"
+	ProbeNotFolder  = "not-folder"
+	ProbeNoIndex    = "no-index"
+	ProbeUnreadable = "unreadable"
+	ProbeRefused    = "refused"
+)
+
+// Probe reports whether the site is servable. The caller runs it as edge's uid.
+func (s Shared) Probe() string {
+	root, problem, err := s.openFolder()
+	if err != nil {
+		return problem
+	}
+	defer root.Close()
+	if err := checkIndex(root); err != nil {
 		return probeErr(err, ProbeNoIndex)
 	}
-	f.Close()
 	return ProbeServing
 }
 

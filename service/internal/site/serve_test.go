@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -30,7 +31,7 @@ func plant(t *testing.T, dir string, files map[string]string) {
 }
 
 func read(root *os.Root, name string) (string, error) {
-	f, err := root.Open(name)
+	f, _, err := openPublished(root, name)
 	if err != nil {
 		return "", err
 	}
@@ -39,9 +40,7 @@ func read(root *os.Root, name string) (string, error) {
 	return string(b), err
 }
 
-// Nothing outside a site folder can be read through it, whatever links the
-// folder holds; a link that stays inside it is an ordinary file.
-func TestOpenKeepsToTheFolder(t *testing.T) {
+func TestPublishedFilesStayWithinTheSite(t *testing.T) {
 	base := t.TempDir()
 	plant(t, base, map[string]string{
 		"secret.txt":          "beside the site",
@@ -49,6 +48,7 @@ func TestOpenKeepsToTheFolder(t *testing.T) {
 		"site/index.html":     "home",
 		"site/docs/a.txt":     "a",
 		"site/same.txt":       "->docs/a.txt",
+		"site/docs-alias":     "->docs",
 		"site/up.txt":         "->../secret.txt",
 		"site/abs.txt":        "->" + filepath.Join(base, "secret.txt"),
 		"site/folder":         "->../other",
@@ -60,22 +60,15 @@ func TestOpenKeepsToTheFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	for name, want := range map[string]string{"index.html": "home", "docs/a.txt": "a", "same.txt": "a", "docs/back.html": "home"} {
+	for name, want := range map[string]string{"index.html": "home", "docs/a.txt": "a"} {
 		if got, err := read(root, name); err != nil || got != want {
 			t.Errorf("%s: %q, %v; want %q", name, got, err, want)
 		}
 	}
-	for _, name := range []string{"up.txt", "abs.txt", "folder/private.txt", "docs/up.txt", "../secret.txt", "docs/../../secret.txt"} {
+	for _, name := range []string{"same.txt", "docs-alias/a.txt", "docs/back.html", "up.txt", "abs.txt", "folder/private.txt", "docs/up.txt", "../secret.txt", "docs/../../secret.txt"} {
 		if got, err := read(root, name); err == nil {
 			t.Errorf("%s was read through the site: %q", name, got)
 		}
-	}
-	// The same through the file system edge's file server is given.
-	if _, err := fs.ReadFile(root.FS(), "up.txt"); err == nil {
-		t.Error("up.txt was read through the site's file system")
-	}
-	if _, err := fs.ReadDir(root.FS(), "folder"); err == nil {
-		t.Error("a linked folder outside the site was listed")
 	}
 }
 
@@ -89,7 +82,6 @@ func TestOpenWantsAnIndex(t *testing.T) {
 		"linked/index.html":     "->../outside.html",
 		"inside/real.html":      "home",
 		"inside/index.html":     "->real.html",
-		"whole":                 "->inside",
 		"plain/index.html":      "home",
 		"plain/.hidden/x":       "x",
 		"notafolder":            "a file",
@@ -97,20 +89,17 @@ func TestOpenWantsAnIndex(t *testing.T) {
 		"absolute/index.html":   "->" + filepath.Join(base, "outside.html"),
 		"plain/sub/readme.html": "readme",
 	})
-	for _, name := range []string{"empty", "folder", "linked", "missing", "notafolder", "dangling", "absolute"} {
+	for _, name := range []string{"empty", "folder", "linked", "inside", "missing", "notafolder", "dangling", "absolute"} {
 		if root, err := Open(filepath.Join(base, name)); err == nil {
 			root.Close()
 			t.Errorf("%s was taken for a site", name)
 		}
 	}
-	for _, name := range []string{"plain", "inside", "whole"} {
-		root, err := Open(filepath.Join(base, name))
-		if err != nil {
-			t.Errorf("%s: %v", name, err)
-			continue
-		}
-		root.Close()
+	root, err := Open(filepath.Join(base, "plain"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	root.Close()
 }
 
 // A site on a shared volume is reached through the volume: no folder name
@@ -222,8 +211,13 @@ func TestProbe(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(filepath.Join(vol, "shut"), 0o755) })
 	for _, folder := range []string{"locked", "shut"} {
-		if got := (Shared{Volume: vol, Path: folder}).Probe(); got != ProbeUnreadable {
+		site := Shared{Volume: vol, Path: folder}
+		if got := site.Probe(); got != ProbeUnreadable {
 			t.Errorf("%q: %s, want %s", folder, got, ProbeUnreadable)
+		}
+		if root, err := site.Open(); err == nil {
+			root.Close()
+			t.Errorf("%q opened without a readable index", folder)
 		}
 	}
 }
@@ -232,6 +226,14 @@ func TestParseShared(t *testing.T) {
 	m, err := ParseShared(`{"a.example":{"volume":"/mnt/volumes/Web Sites","path":"a/public"},"b.example":{"volume":"/mnt/volumes/b","path":""}}`)
 	if err != nil || len(m) != 2 || m["a.example"] != (Shared{Volume: "/mnt/volumes/Web Sites", Path: "a/public"}) || m["b.example"].Path != "" {
 		t.Fatalf("%v %v", m, err)
+	}
+	folder := strings.Join([]string{
+		strings.Repeat("界", 80), strings.Repeat("日", 80), strings.Repeat("月", 80),
+		strings.Repeat("山", 80), strings.Repeat("木", 80),
+	}, "/")
+	long, err := ParseShared(`{"a.example":{"volume":"/mnt/volumes/a","path":"` + folder + `"}}`)
+	if err != nil || long["a.example"].Path != folder {
+		t.Fatalf("shared folder with multibyte names: %v", err)
 	}
 	for _, empty := range []string{"", "  ", "{}"} {
 		if m, err := ParseShared(empty); err != nil || len(m) != 0 {

@@ -446,11 +446,8 @@ func TestUploadedSiteKeepsToItsFolder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if rec := td.as("a.example", "/same.html"); rec.Code != 200 || rec.Body.String() != "site A" {
-		t.Errorf("a link inside the folder: %d %q", rec.Code, rec.Body.String())
-	}
-	for _, path := range []string{"/up.txt", "/other/index.html", "/other/"} {
-		if rec := td.as("a.example", path); rec.Code == 200 || strings.Contains(rec.Body.String(), "beside") || strings.Contains(rec.Body.String(), "site B") {
+	for _, path := range []string{"/same.html", "/up.txt", "/other/index.html", "/other/"} {
+		if rec := td.as("a.example", path); rec.Code != http.StatusNotFound {
 			t.Errorf("%s: %d %q", path, rec.Code, rec.Body.String())
 		}
 	}

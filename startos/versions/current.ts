@@ -1,4 +1,6 @@
 import { VersionInfo } from '@start9labs/start-sdk'
+import { i18n } from '../i18n'
+import { readSharedSites } from '../sharedSites'
 
 export const current = VersionInfo.of({
   version: '0.2.1:0',
@@ -14,7 +16,8 @@ export const current = VersionInfo.of({
 
 - Upload Site and Remove Site are now one action, Configure Sites. Choose a domain and what it shows: the default page, uploaded files, or a shared volume. Choosing Default page is what Remove Site did.
 - While a site is on a shared volume, the service restarts when that volume becomes unavailable and when it returns.
-- A link in a site's folder that points outside the folder is no longer followed. This holds for uploaded sites too.`,
+- Symbolic links inside site folders are not served. Use regular files and directories.
+- Before downgrading, choose Default page or Uploaded files for every shared-volume site. Older versions do not honor the shared-volume choice.`,
     es_ES: `El sitio web de un dominio puede ser ahora una carpeta de un volumen compartido de StartOS.
 
 **Novedades**
@@ -26,7 +29,8 @@ export const current = VersionInfo.of({
 
 - Subir sitio y Eliminar sitio son ahora una sola acción, Configurar sitios. Elija un dominio y qué muestra: la página predeterminada, archivos subidos o un volumen compartido. Elegir Página predeterminada es lo que hacía Eliminar sitio.
 - Mientras un sitio esté en un volumen compartido, el servicio se reinicia cuando ese volumen deja de estar disponible y cuando vuelve.
-- Ya no se sigue un enlace de la carpeta de un sitio que apunte fuera de la carpeta. Esto vale también para los sitios subidos.`,
+- No se sirven enlaces simbólicos dentro de las carpetas de los sitios. Use archivos y directorios normales.
+- Antes de volver a una versión anterior, elija Página predeterminada o Archivos subidos para cada sitio de un volumen compartido. Las versiones anteriores no respetan la selección del volumen compartido.`,
     de_DE: `Die Website einer Domain kann jetzt ein Ordner auf einem freigegebenen StartOS-Volume sein.
 
 **Neu**
@@ -38,7 +42,8 @@ export const current = VersionInfo.of({
 
 - Website hochladen und Website entfernen sind jetzt eine einzige Aktion, Websites konfigurieren. Wählen Sie eine Domain und was sie zeigt: die Standardseite, hochgeladene Dateien oder ein freigegebenes Volume. Die Auswahl Standardseite entspricht dem bisherigen Website entfernen.
 - Solange eine Website auf einem freigegebenen Volume liegt, startet der Dienst neu, wenn dieses Volume nicht mehr verfügbar ist und wenn es zurückkehrt.
-- Einem Link im Ordner einer Website, der aus dem Ordner hinausführt, wird nicht mehr gefolgt. Das gilt auch für hochgeladene Websites.`,
+- Symbolische Links in Website-Ordnern werden nicht bereitgestellt. Verwenden Sie reguläre Dateien und Verzeichnisse.
+- Wählen Sie vor einem Downgrade für jede Website auf einem freigegebenen Volume die Standardseite oder hochgeladene Dateien. Ältere Versionen berücksichtigen die Auswahl des freigegebenen Volumes nicht.`,
     pl_PL: `Witryną domeny może być teraz folder na woluminie współdzielonym StartOS.
 
 **Nowości**
@@ -50,7 +55,8 @@ export const current = VersionInfo.of({
 
 - Prześlij witrynę i Usuń witrynę to teraz jedna akcja, Konfiguruj witryny. Należy wybrać domenę i to, co ona pokazuje: stronę domyślną, przesłane pliki lub wolumin współdzielony. Wybranie opcji Strona domyślna odpowiada dawnej akcji Usuń witrynę.
 - Dopóki witryna znajduje się na woluminie współdzielonym, usługa uruchamia się ponownie, gdy ten wolumin staje się niedostępny i gdy wraca.
-- Dowiązanie w folderze witryny, które prowadzi poza ten folder, nie jest już obsługiwane. Dotyczy to także witryn przesłanych.`,
+- Dowiązania symboliczne wewnątrz folderów witryn nie są udostępniane. Używaj zwykłych plików i katalogów.
+- Przed powrotem do starszej wersji wybierz Stronę domyślną lub Przesłane pliki dla każdej witryny na woluminie współdzielonym. Starsze wersje nie uwzględniają wyboru woluminu współdzielonego.`,
     fr_FR: `Le site web d'un domaine peut désormais être un dossier d'un volume partagé StartOS.
 
 **Nouveautés**
@@ -62,11 +68,19 @@ export const current = VersionInfo.of({
 
 - Téléverser le site et Supprimer le site ne font plus qu'une action, Configurer les sites. Choisissez un domaine et ce qu'il affiche : la page par défaut, des fichiers téléversés ou un volume partagé. Choisir Page par défaut fait ce que faisait Supprimer le site.
 - Tant qu'un site se trouve sur un volume partagé, le service redémarre lorsque ce volume devient indisponible et lorsqu'il revient.
-- Un lien du dossier d'un site qui pointe hors du dossier n'est plus suivi. Cela vaut aussi pour les sites téléversés.`,
+- Les liens symboliques dans les dossiers des sites ne sont pas servis. Utilisez des fichiers ordinaires et des répertoires.
+- Avant de revenir à une version antérieure, choisissez Page par défaut ou Fichiers téléversés pour chaque site sur un volume partagé. Les versions précédentes ne tiennent pas compte du choix du volume partagé.`,
   },
-  // Data is compatible back to 0.1.1:0, the multi-domain format.
   migrations: {
     up: async () => {},
-    down: async () => {},
+    down: async () => {
+      // Older versions may republish a retained upload without an explicit choice.
+      if ((await readSharedSites()).length > 0)
+        throw new Error(
+          i18n(
+            'Before downgrading, choose Default page or Uploaded files for every shared-volume site in Configure Sites.',
+          ),
+        )
+    },
   },
 })

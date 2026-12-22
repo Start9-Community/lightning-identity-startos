@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -412,23 +411,9 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Each domain has its own site folder, and a site is served while that
-	// folder holds an index.html, which is checked on each request: the
-	// Configure Sites action (or an operator with a file
-	// manager, or whoever writes to a shared volume) changes the folders
-	// while this runs, and a restart to notice would drop every wallet's
-	// relay connection.
 	if root := s.openSite(r); root != nil {
 		defer root.Close()
-		// Hidden files are never part of a site: not a .env or .git that
-		// came along with the folder, not the installer's work folders.
-		if !site.Served(r.URL.Path) {
-			http.NotFound(w, r)
-			return
-		}
-		// Every file is opened through the root, so neither a name in the
-		// request nor a link in the folder reaches a file outside it.
-		http.FileServer(noDirListing{http.FS(root.FS())}).ServeHTTP(w, r)
+		site.Serve(root, w, r)
 		return
 	}
 	if r.URL.Path != "/" {
@@ -462,33 +447,6 @@ func (s *Server) openSite(r *http.Request) *os.Root {
 		return nil
 	}
 	return root
-}
-
-// noDirListing hides directory indexes from the static site, and answers
-// "not found" for whatever cannot be opened: a file edge may not read and a
-// link that leads out of the folder are not part of the site, and a visitor
-// is told no more than that.
-type noDirListing struct{ fs http.FileSystem }
-
-func (n noDirListing) Open(name string) (http.File, error) {
-	f, err := n.fs.Open(name)
-	if err != nil {
-		return nil, os.ErrNotExist
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, os.ErrNotExist
-	}
-	if st.IsDir() {
-		idx, err := n.fs.Open(path.Join(name, "index.html"))
-		if err != nil {
-			f.Close()
-			return nil, os.ErrNotExist
-		}
-		idx.Close()
-	}
-	return f, nil
 }
 
 // marshal is used by tests.

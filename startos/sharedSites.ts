@@ -11,8 +11,8 @@ import { sdk } from './sdk'
  * the volume's id. `main` mounts each volume a served domain uses into
  * edge's container and nowhere else, always read-only whatever the grant
  * allows, and tells edge which folder is which domain's. Edge opens every
- * file through the site's folder (service/internal/site/serve.go), so a
- * link on the volume leads nowhere outside it.
+ * file relative to the selected site's folder (service/internal/site/serve.go).
+ * Published paths never follow symbolic links.
  */
 export type SharedSite = { domain: string; volume: string; path: string }
 
@@ -250,7 +250,7 @@ export async function sharedSitesHealth(
       case 'refused':
         problems.push(
           i18n(
-            '${domain}: ${folder} or its index.html is a link that leads somewhere else. Use a real folder and a real file.',
+            '${domain}: could not open ${folder} or its index.html. Use a folder on the selected volume and a regular index.html, not a symbolic link.',
             { domain, folder },
           ),
         )
