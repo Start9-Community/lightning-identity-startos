@@ -173,6 +173,7 @@ func TestProbe(t *testing.T) {
 		"empty":    ProbeNoIndex,
 		"dirindex": ProbeNoIndex,
 		"file":     ProbeNotFolder,
+		"file/sub": ProbeNotFolder,
 		"missing":  ProbeNoFolder,
 		"web/sub":  ProbeNoFolder,
 		"out":      ProbeRefused,

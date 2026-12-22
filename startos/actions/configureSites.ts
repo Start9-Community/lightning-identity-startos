@@ -125,10 +125,7 @@ export const configureSites = sdk.Action.withInput(
           'Choose a domain by its selected site source. The Sites on shared volumes health check reports whether a shared site is serving. A domain removed from the Public interface is listed while it still has a site, so it can be set to "Default page".',
         ),
         values: Object.fromEntries(
-          selections.map(({ domain, text }) => [
-            domain,
-            `${domain} (${text})`,
-          ]),
+          selections.map(({ domain, text }) => [domain, `${domain} (${text})`]),
         ),
         // Nothing is preselected unless there is nothing to choose.
         default: domains.length === 1 ? domains[0] : null,

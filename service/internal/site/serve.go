@@ -98,10 +98,16 @@ func (s Shared) openFolder() (*os.Root, string, error) {
 	} else if !CleanFolder(name) {
 		return nil, ProbeRefused, fs.ErrInvalid
 	}
-	root, err := vol.OpenRoot(name)
-	if errors.Is(err, unix.ENOTDIR) {
-		return nil, ProbeNotFolder, err
+	// What is at the path is asked before it is opened: opening a file as a
+	// root fails with an error that cannot be told from the others.
+	st, err := vol.Stat(name)
+	if errors.Is(err, unix.ENOTDIR) || (err == nil && !st.IsDir()) {
+		return nil, ProbeNotFolder, fs.ErrInvalid
 	}
+	if err != nil {
+		return nil, probeErr(err, ProbeNoFolder), err
+	}
+	root, err := vol.OpenRoot(name)
 	if err != nil {
 		return nil, probeErr(err, ProbeNoFolder), err
 	}
