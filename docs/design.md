@@ -831,4 +831,10 @@ StartOS 0.4.3 has shared volumes: storage the operator creates, on the server, a
 
 On the node (2026-12-17, StartOS 0.4.3), with the first build and its three actions: a shared volume on the server's own drive, named `sites`, was granted, and a domain was pointed at a folder on it that did not exist yet. The health check failed with "no folder". The folder was made, and it failed with "no index.html". The site was put there with FileBrowser Quantum, and the check passed. So the mount into edge works, the probe sees what is there, and edge, which is not root, can read files another service wrote to the volume. Remove Site then let go of the folder; what it was going to do was clear only from its result, which is what led to the one action above.
 
-Not yet seen on a node: Configure Sites itself; a link out of the folder and a hidden file being refused; a grant taken back; and a volume on a drive or a share going away and returning.
+Configure Sites was then tried there: a domain was set to Default page and then to a folder on the shared volume; an archive was uploaded through the new form; and a domain went back to its uploaded files with no archive given. Each did what it says.
+
+Then what the folder may not do, with files made from the server's own shell in the shared folder: a link to `/etc/passwd` and a link to a file elsewhere on the volume both answered 404, a link to the folder's own `index.html` served the home page, and a `.env` answered 404.
+
+Then the grant. Access to the volume was taken back: the service restarted and the domain showed the default page. Read access was given again: the service restarted and the site was back.
+
+Not seen on a node: a volume on a drive or a share going away and returning.
