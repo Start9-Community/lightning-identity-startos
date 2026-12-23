@@ -143,8 +143,8 @@ func TestPerClientLimit(t *testing.T) {
 	}
 }
 
-// The site folder changes while edge runs (the Upload Site and Remove Site
-// actions); edge follows it without a restart, and never serves a hidden
+// The site folder changes while edge runs (the Configure Sites action);
+// edge follows it without a restart, and never serves a hidden
 // path from it.
 func TestSiteFollowsTheFolder(t *testing.T) {
 	s, _, _ := testServer(t)
@@ -186,13 +186,15 @@ func TestSiteFollowsTheFolder(t *testing.T) {
 	put(".env", "SECRET=1")
 	put(".git/config", "[core]")
 	put("docs/.htaccess", "deny")
+	put("docs/index.html", "Documentation")
+	put("drafts/index.html/index.html", "Draft")
 	put(".incoming/index.html", "half unpacked")
-	for path, want := range map[string]string{"/": "hello", "/about.html": "about", "/img/logo.png": "PNG", "/.well-known/security.txt": "Contact:"} {
+	for path, want := range map[string]string{"/": "hello", "/about.html": "about", "/img/logo.png": "PNG", "/docs/": "Documentation", "/.well-known/security.txt": "Contact:"} {
 		if code, b := body(path); code != 200 || !strings.Contains(b, want) {
 			t.Errorf("%s: %d %q, want %q", path, code, b, want)
 		}
 	}
-	for _, path := range []string{"/.env", "/.git/config", "/docs/.htaccess", "/.incoming/index.html", "/.incoming/", "/img/"} {
+	for _, path := range []string{"/.env", "/.git/config", "/docs/.htaccess", "/.incoming/index.html", "/.incoming/", "/img/", "/drafts/"} {
 		if code, b := body(path); code != 404 || strings.Contains(b, "SECRET") {
 			t.Errorf("%s: %d %q, want 404", path, code, b)
 		}

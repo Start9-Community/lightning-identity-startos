@@ -1,16 +1,20 @@
-import { mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { lstat, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { T } from '@start9labs/start-sdk'
 import { isDomainName, publicDomains } from './domains'
 import { sdk } from './sdk'
+import { readSharedSites } from './sharedSites'
 
 /**
- * The optional static sites, one per domain (`sites/<domain>/` on the main
+ * The optional static sites, one per domain, are chosen in one action,
+ * Configure Sites. An uploaded site is `sites/<domain>/` on the main
  * volume; edge mounts `sites/` read-only and serves each domain's folder at
- * that domain's `/`), are managed by two actions. Neither daemon takes
- * part: StartOS receives the archive, and `edge site ...` — the unpacker in
+ * that domain's `/`. Neither daemon takes part in an upload: StartOS
+ * receives the archive, and `edge site ...` — the unpacker in
  * service/internal/site — runs once in a throwaway container that mounts
- * the upload and sites folders and nothing else.
+ * the upload and sites folders and nothing else. A domain's site can
+ * instead be a folder on a shared volume (sharedSites.ts), which takes the
+ * uploaded one's place for as long as it is set.
  */
 
 /** Largest archive StartOS will accept for the upload, in bytes. */
@@ -71,13 +75,13 @@ export async function runSiteTool<Report>(
 ): Promise<Report> {
   const mounts = sdk.Mounts.of()
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: uploadSubpath,
       mountpoint: '/upload',
       readonly: true,
     })
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: sitesSubpath,
       mountpoint: '/sites',
       readonly: false,
@@ -98,23 +102,44 @@ export async function runSiteTool<Report>(
 }
 
 /**
- * What the two actions offer in their domain select: the domains of the
- * Public interface. With `withSites`, the
- * domains that have a site folder too, served or not: a domain that has
- * left the interface is listed for as long as its folder remains, so that
- * its site can still be removed.
+ * The domains that have a site folder or a folder on a shared volume, and
+ * the served ones, sorted: a domain that has left the interface is listed
+ * for as long as either remains, so that its site can still be removed.
+ */
+async function domainsWithSites(
+  served: string[],
+  shared: { domain: string }[],
+): Promise<string[]> {
+  const domains = new Set(served)
+  const entries = await readdir(sitesDir(), { withFileTypes: true }).catch(
+    () => [],
+  )
+  for (const entry of entries)
+    if (entry.isDirectory() && isDomainName(entry.name)) domains.add(entry.name)
+  for (const { domain } of shared) if (isDomainName(domain)) domains.add(domain)
+  return [...domains].sort()
+}
+
+/**
+ * What Configure Sites offers in its domain select: the domains of the
+ * Public interface (`served`), and with them any other that still has a
+ * site.
  */
 export async function siteDomains(
   effects: T.Effects,
-  withSites: boolean,
 ): Promise<{ domains: string[]; served: string[] }> {
   const served = (await publicDomains(effects).once()).map((d) => d.domain)
-  const domains = new Set(served)
-  if (withSites) {
-    await prepareFolders()
-    for (const entry of await readdir(sitesDir(), { withFileTypes: true }))
-      if (entry.isDirectory() && isDomainName(entry.name))
-        domains.add(entry.name)
+  return {
+    domains: await domainsWithSites(served, await readSharedSites()),
+    served,
   }
-  return { domains: [...domains].sort(), served }
+}
+
+/** Whether a domain has an uploaded site: an index.html in its folder. */
+export async function hasUploadedSite(domain: string): Promise<boolean> {
+  if (!isDomainName(domain)) return false
+  const st = await lstat(join(sitesDir(), domain, 'index.html')).catch(
+    () => null,
+  )
+  return !!st && st.isFile()
 }

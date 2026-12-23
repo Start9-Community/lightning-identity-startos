@@ -37,7 +37,11 @@ type Options struct {
 	// SitesDir holds the optional static sites, one folder per domain:
 	// SitesDir/<domain>/index.html is that domain's landing page.
 	SitesDir string
-	Log      *slog.Logger
+	// SharedSites are the domains whose site is a folder on a shared
+	// volume. Such a domain's site is that folder and never the one in
+	// SitesDir, also while the volume is away.
+	SharedSites map[string]site.Shared
+	Log         *slog.Logger
 	// Rate limits: per-identity invoice requests and per-client requests
 	// (the bucket holds one minute's worth, so that is also the burst).
 	InvoicesPerMinute int
@@ -407,19 +411,9 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Each domain has its own site folder, and a site is served while that
-	// folder holds an index.html, which is checked on each request: the
-	// Upload Site and Remove Site actions (or an operator with a file
-	// manager) change the folders while this runs, and a restart to notice
-	// would drop every wallet's relay connection.
-	if dir := s.siteDir(r); dir != "" && site.Present(dir) {
-		// Hidden files are never part of a site: not a .env or .git that
-		// came along with the folder, not the installer's work folders.
-		if !site.Served(r.URL.Path) {
-			http.NotFound(w, r)
-			return
-		}
-		http.FileServer(noDirListing{http.Dir(dir)}).ServeHTTP(w, r)
+	if root := s.openSite(r); root != nil {
+		defer root.Close()
+		site.Serve(root, w, r)
 		return
 	}
 	if r.URL.Path != "/" {
@@ -430,43 +424,29 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("Lightning addresses are served from this domain.\n"))
 }
 
-// siteDir is the folder a request's site would be in: the one named after the
-// domain the request is for. "" when there are no sites, or the request is
-// for no domain of this service. The name is one of the served domains, and
+// openSite opens the site of the domain a request is for: the folder on a
+// shared volume if the domain has one, else the folder named after the
+// domain in SitesDir. nil when the request is for no domain of this service
+// or that domain has no site now. The name is one of the served domains, and
 // is checked again to be a DNS name before it becomes part of a path.
-func (s *Server) siteDir(r *http.Request) string {
-	if s.o.SitesDir == "" {
-		return ""
-	}
+func (s *Server) openSite(r *http.Request) *os.Root {
 	domain := domainOf(s.o.Identities.Doc(), r)
 	if !identity.ValidDomain(domain) {
-		return ""
+		return nil
 	}
-	return filepath.Join(s.o.SitesDir, domain)
-}
-
-// noDirListing hides directory indexes from the static site.
-type noDirListing struct{ fs http.FileSystem }
-
-func (n noDirListing) Open(name string) (http.File, error) {
-	f, err := n.fs.Open(name)
+	var root *os.Root
+	var err error
+	if shared, ok := s.o.SharedSites[domain]; ok {
+		root, err = shared.Open()
+	} else if s.o.SitesDir != "" {
+		root, err = site.Open(filepath.Join(s.o.SitesDir, domain))
+	} else {
+		return nil
+	}
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if st.IsDir() {
-		idx, err := n.fs.Open(filepath.Join(name, "index.html"))
-		if err != nil {
-			f.Close()
-			return nil, os.ErrNotExist
-		}
-		idx.Close()
-	}
-	return f, nil
+	return root
 }
 
 // marshal is used by tests.

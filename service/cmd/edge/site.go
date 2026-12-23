@@ -12,17 +12,18 @@ import (
 	"github.com/Start9-Community/lightning-identity-startos/service/internal/site"
 )
 
-// siteCommand is `edge site install|remove|migrate`: the one-offs that the
-// Upload Site and Remove Site actions run in a throwaway container, and the
+// siteCommand is `edge site install|remove|migrate|probe`: the one-offs that
+// the Configure Sites action runs in a throwaway container, the
 // move of a site from before sites were per domain, which the volume
-// preparation runs at start. It is in this binary because edge is the
+// preparation runs at start, and the look at a site on a shared volume that
+// the health check runs in edge's own container. It is in this binary because edge is the
 // process with nothing to protect: it links no credential code and the
 // container it runs in mounts only the upload and sites folders. It prints
 // a JSON report on stdout, or one sentence saying what was wrong on stderr
 // and exits 1.
 func siteCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: edge site install|remove|migrate ...")
+		fmt.Fprintln(os.Stderr, "usage: edge site install|remove|migrate|probe ...")
 		return 2
 	}
 	fl := flag.NewFlagSet("edge site "+args[0], flag.ContinueOnError)
@@ -85,6 +86,14 @@ func siteCommand(args []string) int {
 			return fail(err)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"site": did, "domain": *domain})
+		return 0
+	case "probe":
+		volume := fl.String("volume", "", "where the shared volume is mounted")
+		folder := fl.String("path", "", "the site's folder inside it")
+		if err := fl.Parse(args[1:]); err != nil {
+			return 2
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"state": site.Shared{Volume: *volume, Path: *folder}.Probe()})
 		return 0
 	}
 	fmt.Fprintf(os.Stderr, "edge site: unknown command %q\n", args[0])

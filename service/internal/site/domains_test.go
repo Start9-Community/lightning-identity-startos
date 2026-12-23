@@ -148,7 +148,7 @@ func TestMigrate(t *testing.T) {
 			t.Fatal(err)
 		}
 		if did, err := Migrate(old, dest); err != nil || did != MigratedKept {
-			t.Fatalf("after Remove Site and a restart: %q %v", did, err)
+			t.Fatalf("after the site was removed and a restart: %q %v", did, err)
 		}
 		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("the removed site was recreated: %v", err)
