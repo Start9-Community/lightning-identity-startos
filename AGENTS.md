@@ -6,9 +6,9 @@ Develop it inside a StartOS packaging workspace created by `start-cli s9pk init-
 which provides the packaging guide and agent context one level up. If you're reading this in a
 bare clone with no workspace, the full guide is at <https://docs.start9.com/packaging>.
 
-`service/` holds the application itself (Go); there is no separate upstream. `docs/design.md` is the rationale, updated when a decision changes.
-
 ## This repo
+
+`service/` holds the application itself (Go); there is no separate upstream. `docs/design.md` is the rationale, updated when a decision changes.
 
 - The three-process split is the product. Never mount `credentials/`, `guard/` or any LND
   volume into `edge`; never mount LND's `main` volume anywhere (its `store.json` holds the
